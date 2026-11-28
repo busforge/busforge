@@ -425,7 +425,7 @@ describe("a BinaryValue parameter writes its enumeration's bytes", () => {
 // rest; diffBytes counts only the owned bytes that actually change.
 const relTarget = (owned: (boolean | number)[], bytes: number[], verify: (boolean | number)[] = owned, constant: number[] = owned.map(() => 0)): RelativeSegmentTarget => {
   const bits = (m: (boolean | number)[]) => m.map((o) => (o === true ? 0xff : o === false ? 0 : o));
-  return { lsm: 4, size: owned.length, bytes: Buffer.from(bytes), owned: bits(owned), verify: bits(verify), markers: owned.map(() => 0), constant, constants: [], defaulted: new Set() };
+  return { lsm: 4, size: owned.length, bytes: Buffer.from(bytes), owned: bits(owned), verify: bits(verify), markers: owned.map(() => 0), constant, constants: [], defaulted: new Set(), refused: new Set() };
 };
 
 test("mergeRelativeTarget overlays owned bytes, preserves unowned, counts owned changes", () => {

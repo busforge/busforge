@@ -1645,6 +1645,7 @@ export class SystemBProfile extends DeviceProfile {
       if (target && img) {
         const deviceVals = decodeParameterImage(model, LSM, img);
         dropUnownedText(model, deviceVals, (p) => (!p.codeSegment || model.segments.find((s) => s.id === p.codeSegment)?.lsm === LSM ? target.owned : undefined));
+        for (const refId of target.refused) deviceVals.delete(refId);
         const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
         foldDeviceValues(paramBase, deviceVals, decodeParameterImage(model, LSM, target.bytes), ctx.liveParams, model, device, target.defaulted);
         deviceConfig = device?.deviceConfig;
@@ -2139,7 +2140,10 @@ export class System7Profile extends DeviceProfile {
         for (const [r, v] of decodeAbsoluteImage(absModel, t.id, deviceImgs[i])) deviceVals.set(r, v);
         for (const [r, v] of decodeAbsoluteImage(absModel, t.id, t.bytes)) projectVals.set(r, v);
       });
-      for (const t of absoluteTargets) dropUnownedText(absModel, deviceVals, (p) => (p.codeSegment === t.id ? t.owned : undefined));
+      for (const t of absoluteTargets) {
+        dropUnownedText(absModel, deviceVals, (p) => (p.codeSegment === t.id ? t.owned : undefined));
+        for (const refId of t.refused) deviceVals.delete(refId);
+      }
       const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
       foldDeviceValues(paramBase, deviceVals, projectVals, ctx.liveParams, absModel, device);
       const links = decodeGroupTablesMv0705(gt.addr, gt.assoc);
@@ -2648,7 +2652,10 @@ export class System1Profile extends DeviceProfile {
       const paramBase = new Map(ctx.baseParams ?? ctx.liveParams);
       const deviceVals = decodeAbsoluteImage(model, seg.id, eeprom);
       const projectVals = target ? decodeAbsoluteImage(model, seg.id, target.bytes) : new Map<string, string>();
-      if (target) dropUnownedText(model, deviceVals, (p) => (p.codeSegment === seg.id ? target.owned : undefined));
+      if (target) {
+        dropUnownedText(model, deviceVals, (p) => (p.codeSegment === seg.id ? target.owned : undefined));
+        for (const refId of target.refused) deviceVals.delete(refId);
+      }
       const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
       foldDeviceValues(paramBase, deviceVals, projectVals, ctx.liveParams, model, device);
       const links = decodeEmptyBcu1Tables(eeprom);

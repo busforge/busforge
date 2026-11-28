@@ -558,9 +558,10 @@ function buildDeviceConfigReading(
     // native sRGB colour picker; HSV (and any other space) stays unsupported
     // until its encoding is verified, so we never write a wrong colour back.
     else if (type?.base === "Color" && type.colorSpace === "RGB") control = "color";
-    // TypeTime: a raw integer count of `unit` (e.g. Seconds), encoded as an integer in
-    // the image. The frontend renders an hh:mm:ss duration for second-based units, else a
-    // number + unit input.
+    // TypeTime: a raw integer count of `unit` for plain units (encoded as an integer), or a
+    // packed time field for Packed* units (encoded by the packed TypeTime codec where proven).
+    // The frontend renders an hh:mm:ss duration for plain second-based units, else a number +
+    // unit input.
     else if (type?.base === "Time") control = "time";
     // TypeIPAddress: a dotted-quad host address; validated text input, 4-byte codec.
     else if (type?.base === "IPAddress") control = "ip";

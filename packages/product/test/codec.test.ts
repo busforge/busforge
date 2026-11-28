@@ -344,3 +344,110 @@ describe("little-endian parameter byte order", () => {
     expect(() => buildHex(x, { "R-Pip": "203.0.113.11" })).toThrow(/little-endian/);
   });
 });
+
+// ETS 6.4.1 downloads (private corpus captures/ets-sweep/):
+// - M-000C_A-1337-10-C0E0 and M-0019_A-000C-11-DE9F-O00FC encode 24-bit PackedDaysHoursMinutesAndSeconds
+//   as [seconds, minutes, hours] (2->020000, 10->0a0000, 30->1e0000, 60->000100, 300->000500, 600->000a00,
+//   900->000f00, 3600->000001, 14400->000004).
+// - M-00C8_A-2104-30-BC42 active UP-62/2548/5034/7520 encode 24-bit PackedMinutesSecondsAndMilliseconds
+//   (Value="65535") as plain 24-bit big-endian 00ffff (overwriting manufacturer <Data> 178501).
+describe("packed TypeTime codec", () => {
+  const seg8 = () => [{ id: "S", lsm: 4, size: 8, data: Buffer.alloc(8) }];
+
+  describe("PackedDaysHoursMinutesAndSeconds (24-bit, BigEndian)", () => {
+    const m = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: "PackedDaysHoursMinutesAndSeconds" } }, { Pt: { type: "Tt", offset: 2 } }, seg8());
+
+    test("encodes ETS-proven vectors as [seconds, minutes, hours] and round-trips", () => {
+      const vectors: [string, string][] = [
+        ["0", "000000"],
+        ["2", "020000"],
+        ["10", "0a0000"],
+        ["30", "1e0000"],
+        ["60", "000100"],
+        ["300", "000500"],
+        ["600", "000a00"],
+        ["900", "000f00"],
+        ["3600", "000001"],
+        ["14400", "000004"],
+        ["3661", "010101"],
+        ["86399", "3b3b17"],
+      ];
+      for (const [val, hex] of vectors) {
+        expect(buildHex(m, { "R-Pt": val }).slice(4, 10)).toBe(hex);
+        expect(roundtrip(m, { "R-Pt": val })["R-Pt"]).toBe(val);
+      }
+      expect(buildHex(m, { "R-Pt": " 60 " }).slice(4, 10)).toBe("000100");
+    });
+
+    test("refuses >= 86400 s (days >= 1 unproven) and invalid/negative/unsafe values", () => {
+      for (const hi of ["86400", "89940", "691199"]) {
+        expect(() => buildHex(m, { "R-Pt": hi })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+      }
+      for (const bad of ["-1", "1.5", "", "   ", "+10", "abc", "0x10", "1e2", "-0", "9007199254740992"]) {
+        expect(() => buildHex(m, { "R-Pt": bad })).toThrow(expect.objectContaining({ code: "PARAM_VALUE_OUT_OF_RANGE" }));
+      }
+    });
+
+    test("decode returns undefined for out-of-range packed components (>= 60 s, >= 60 m, >= 24 h)", () => {
+      for (const badHex of ["3c0000", "003c00", "000018", "000020", "ffffff"]) {
+        const img = Buffer.alloc(8);
+        Buffer.from(badHex, "hex").copy(img, 2);
+        expect(decodeParameterImage(m, 4, img).has("R-Pt")).toBe(false);
+      }
+    });
+  });
+
+  describe("PackedMinutesSecondsAndMilliseconds (24-bit, BigEndian)", () => {
+    const m = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: "PackedMinutesSecondsAndMilliseconds" } }, { Pt: { type: "Tt", offset: 2 } }, seg8());
+
+    test("encodes and decodes only the ETS-proven 65535 ms -> 00 ff ff vector (M-00C8)", () => {
+      expect(buildHex(m, { "R-Pt": "65535" }).slice(4, 10)).toBe("00ffff");
+      expect(buildHex(m, { "R-Pt": " 65535 " }).slice(4, 10)).toBe("00ffff");
+      expect(roundtrip(m, { "R-Pt": "65535" })["R-Pt"]).toBe("65535");
+    });
+
+    test("refuses unproven values on write and skips unproven byte patterns (incl. packed <Data> 17 85 01) on decode", () => {
+      for (const unproven of ["0", "800", "5000", "65534", "65536", "16777215"]) {
+        expect(() => buildHex(m, { "R-Pt": unproven })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+      }
+      for (const bad of ["-1", "1.5", "", "   ", "+65535", "0xff", "9007199254740992"]) {
+        expect(() => buildHex(m, { "R-Pt": bad })).toThrow(expect.objectContaining({ code: "PARAM_VALUE_OUT_OF_RANGE" }));
+      }
+      for (const rawHex of ["000000", "178501", "000320", "20c000", "ffffff"]) {
+        const img = Buffer.alloc(8);
+        Buffer.from(rawHex, "hex").copy(img, 2);
+        expect(decodeParameterImage(m, 4, img).has("R-Pt")).toBe(false);
+      }
+    });
+  });
+
+  test("refuses unproven Packed* units, widths, bit offsets, invalid/past-segment offsets, and little-endian byte order", () => {
+    for (const unit of ["PackedSecondsAndMilliseconds", "PackedHoursAndMinutes", undefined]) {
+      const u = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: unit } }, { Pt: { type: "Tt", offset: 0 } }, seg8());
+      expect(() => buildHex(u, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+      expect(decodeParameterImage(u, 4, Buffer.alloc(8)).has("R-Pt")).toBe(false);
+    }
+    for (const width of [0, 8, 16, 32, 64, Number.NaN]) {
+      for (const unit of ["PackedDaysHoursMinutesAndSeconds", "PackedMinutesSecondsAndMilliseconds"]) {
+        const w = mk({ Tt: { base: "Time", sizeInBit: width, timeUnit: unit } }, { Pt: { type: "Tt", offset: 0 } }, [{ id: "S", lsm: 4, size: 16, data: Buffer.alloc(16) }]);
+        expect(() => buildHex(w, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+        expect(decodeParameterImage(w, 4, Buffer.alloc(16)).has("R-Pt")).toBe(false);
+      }
+    }
+    for (const bit of [4, 8]) {
+      const shifted = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: "PackedDaysHoursMinutesAndSeconds" } }, { Pt: { type: "Tt", offset: 0, bit } }, seg8());
+      expect(() => buildHex(shifted, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+      expect(decodeParameterImage(shifted, 4, Buffer.alloc(8)).has("R-Pt")).toBe(false);
+    }
+    for (const offset of [-1, 0.5, 6, Number.NaN]) {
+      const badOff = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: "PackedDaysHoursMinutesAndSeconds" } }, { Pt: { type: "Tt", offset } }, seg8());
+      expect(() => buildHex(badOff, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+      expect(decodeParameterImage(badOff, 4, Buffer.alloc(8)).has("R-Pt")).toBe(false);
+    }
+    for (const unit of ["PackedDaysHoursMinutesAndSeconds", "PackedMinutesSecondsAndMilliseconds"]) {
+      const le = mk({ Tt: { base: "Time", sizeInBit: 24, timeUnit: unit, littleEndian: true } }, { Pt: { type: "Tt", offset: 0 } }, seg8());
+      expect(() => buildHex(le, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
+      expect(decodeParameterImage(le, 4, Buffer.alloc(8)).has("R-Pt")).toBe(false);
+    }
+  });
+});

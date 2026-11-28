@@ -145,3 +145,88 @@ test("TypeTime projects to a Number base in the image model (config tags it Time
   const model = toAppModel(app);
   expect(model.types.get("M-0005_A-0001-01-0001_PT-t")?.base).toBe("Number"); // image encodes as int
 });
+
+test("packed TypeTime projects to base Time with timeUnit, encodes proven layouts, and refuses unproven ones", async () => {
+  const { buildRelativeSegmentTarget, buildAbsoluteSegmentTargets } = await import("../src/deviceimage.ts");
+  const relXml = (unitAttr: string, sizeInBit: number, value: string, opts: { le?: boolean; hidden?: boolean } = {}) => `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="M-0005_A-0002-01-0001" ApplicationNumber="2" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="PackedTime">
+<Static>
+<Code><RelativeSegment Id="M-0005_A-0002-01-0001_RS-4" LoadStateMachine="4" Size="8"/></Code>
+<ParameterTypes><ParameterType Id="M-0005_A-0002-01-0001_PT-t"><TypeTime SizeInBit="${sizeInBit}"${unitAttr}/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="M-0005_A-0002-01-0001_P-1" ParameterType="M-0005_A-0002-01-0001_PT-t" Text="Delay" Value="${value}"><Memory CodeSegment="M-0005_A-0002-01-0001_RS-4" Offset="0" BitOffset="0"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="M-0005_A-0002-01-0001_P-1_R" RefId="M-0005_A-0002-01-0001_P-1"/></ParameterRefs>
+${opts.le ? `<Options ParameterByteOrder="LittleEndian"/>` : ""}
+</Static>
+<Dynamic>${opts.hidden ? "" : `<ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="M-0005_A-0002-01-0001_P-1_R"/></ParameterBlock></ChannelIndependentBlock>`}</Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+
+  // Plain TypeTime units and omitted Unit stay on base "Number" (no timeUnit).
+  for (const attr of [` Unit="Seconds"`, ` Unit="Milliseconds"`, ""]) {
+    const plain = toAppModel(parseAppConfig(relXml(attr, 16, "60")));
+    expect(plain.types.get("M-0005_A-0002-01-0001_PT-t")).toMatchObject({ base: "Number", sizeInBit: 16 });
+    expect(plain.types.get("M-0005_A-0002-01-0001_PT-t")?.timeUnit).toBeUndefined();
+  }
+
+  const app = parseAppConfig(relXml(` Unit="PackedDaysHoursMinutesAndSeconds"`, 24, "3661"));
+  const model = toAppModel(app);
+  expect(model.types.get("M-0005_A-0002-01-0001_PT-t")).toMatchObject({ base: "Time", sizeInBit: 24, timeUnit: "PackedDaysHoursMinutesAndSeconds" });
+  const target = buildRelativeSegmentTarget(app, new Map(), 4)!;
+  expect(target.bytes.subarray(0, 3).toString("hex")).toBe("010101");
+  expect(target.refused.size).toBe(0);
+
+  // Proven unit with unproven width (0-bit or > 48-bit) and unproven unit/value refuse loudly on write,
+  // and record their ref in target.refused under read-back mode (textRefusals: "skip").
+  for (const [unitAttr, bits, val] of [
+    [` Unit="PackedDaysHoursMinutesAndSeconds"`, 64, "10"],
+    [` Unit="PackedDaysHoursMinutesAndSeconds"`, 0, "10"],
+    [` Unit="PackedSecondsAndMilliseconds"`, 24, "10"],
+    [` Unit="PackedMinutesSecondsAndMilliseconds"`, 24, "800"],
+  ] as const) {
+    const bad = parseAppConfig(relXml(unitAttr, bits, val));
+    expect(() => buildRelativeSegmentTarget(bad, new Map(), 4)).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+    const rb = buildRelativeSegmentTarget(bad, new Map(), 4, { textRefusals: "skip" })!;
+    expect(rb.owned.every((m) => m === 0)).toBe(true);
+    expect(rb.refused.has("M-0005_A-0002-01-0001_P-1_R")).toBe(true);
+  }
+
+  // Little-endian and hidden packed TypeTime refuse on relative segments (including under DownloadInvisibleParameters="Background" with malformed SizeInBit).
+  expect(() => buildRelativeSegmentTarget(parseAppConfig(relXml(` Unit="PackedDaysHoursMinutesAndSeconds"`, 24, "10", { le: true })), new Map(), 4))
+    .toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
+  expect(() => buildRelativeSegmentTarget(parseAppConfig(relXml(` Unit="PackedDaysHoursMinutesAndSeconds"`, 24, "86400", { hidden: true })), new Map(), 4))
+    .toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+  const bgMalformed = relXml(` Unit="PackedDaysHoursMinutesAndSeconds"`, 0, "10", { hidden: true })
+    .replace('SizeInBit="0"', 'SizeInBit="abc"')
+    .replace("</Static>", '<Options DownloadInvisibleParameters="Background"/></Static>');
+  expect(() => buildRelativeSegmentTarget(parseAppConfig(bgMalformed), new Map(), 4))
+    .toThrow(expect.objectContaining({ code: "PARAM_HIDDEN_UNSUPPORTED" }));
+
+  // Absolute-segment path also refuses unproven packed TypeTime (active, hidden, 0-bit, 64-bit, LE) on write and skips/records on read-back.
+  const absXml = (unit: string, bits: number, value: string, opts: { le?: boolean; hidden?: boolean } = {}) => `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="M-0005_A-0003-01-0001" ApplicationNumber="3" ApplicationVersion="1" MaskVersion="MV-0705" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="AbsPacked">
+<Static>
+<Code><AbsoluteSegment Id="M-0005_A-0003-01-0001_AS-1" Address="100" Size="8"/></Code>
+<ParameterTypes><ParameterType Id="M-0005_A-0003-01-0001_PT-t"><TypeTime SizeInBit="${bits}" Unit="${unit}"/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="M-0005_A-0003-01-0001_P-1" ParameterType="M-0005_A-0003-01-0001_PT-t" Text="Delay" Value="${value}"><Memory CodeSegment="M-0005_A-0003-01-0001_AS-1" Offset="0" BitOffset="0"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="M-0005_A-0003-01-0001_P-1_R" RefId="M-0005_A-0003-01-0001_P-1"/></ParameterRefs>
+${opts.le ? `<Options ParameterByteOrder="LittleEndian"/>` : ""}
+</Static>
+<Dynamic>${opts.hidden ? "" : `<ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="M-0005_A-0003-01-0001_P-1_R"/></ParameterBlock></ChannelIndependentBlock>`}</Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  for (const [unit, bits, val] of [
+    ["PackedSecondsAndMilliseconds", 24, "10"],
+    ["PackedDaysHoursMinutesAndSeconds", 0, "10"],
+    ["PackedDaysHoursMinutesAndSeconds", 64, "10"],
+  ] as const) {
+    const absApp = parseAppConfig(absXml(unit, bits, val));
+    expect(() => buildAbsoluteSegmentTargets(absApp, new Map())).toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+    const absReadback = buildAbsoluteSegmentTargets(absApp, new Map(), { textRefusals: "skip" });
+    expect(absReadback[0].owned.every((m) => m === 0)).toBe(true);
+    expect(absReadback[0].refused.has("M-0005_A-0003-01-0001_P-1_R")).toBe(true);
+  }
+  expect(() => buildAbsoluteSegmentTargets(parseAppConfig(absXml("PackedDaysHoursMinutesAndSeconds", 24, "10", { le: true })), new Map()))
+    .toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
+  expect(() => buildAbsoluteSegmentTargets(parseAppConfig(absXml("PackedDaysHoursMinutesAndSeconds", 24, "86400", { hidden: true })), new Map()))
+    .toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+});

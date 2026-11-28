@@ -551,3 +551,94 @@ corpusDescribe("System B readState: an inactive parameter with a stored value ke
     expect(rb.paramBase.get(REF)).toBe("Bit Alarm 1");
   });
 });
+
+// A packed TypeTime value the codec refuses (e.g. >= 86400 s on 24-bit PackedDaysHoursMinutesAndSeconds)
+// is skipped in read-back's build (`textRefusals: "skip"`), leaving `<Data>` in target.bytes. If the
+// device also holds `<Data>` (or zero-init), read-back must NOT fold the refused project value as "in sync":
+// the parameter stays out of `deviceVals` and keeps whatever baseline it previously had.
+test("System B and System 7 readState: a refused packed TypeTime parameter is never laundered as in sync", async () => {
+  const dataB64 = Buffer.from([0x00, 0x01, 0x00, 0x00]).toString("base64"); // 60 s in [sec, min, hr]
+  const refIdB = "M-0005_A-0010-01-0001_P-1_R";
+  const xmlB = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="M-0005_A-0010-01-0001" ApplicationNumber="10" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="PackedTimeRB">
+<Static>
+<Code><RelativeSegment Id="M-0005_A-0010-01-0001_RS-4-0" Name="P" LoadStateMachine="4" Size="4"><Data>${dataB64}</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="M-0005_A-0010-01-0001_PT-t"><TypeTime SizeInBit="24" Unit="PackedDaysHoursMinutesAndSeconds"/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="M-0005_A-0010-01-0001_P-1" ParameterType="M-0005_A-0010-01-0001_PT-t" Text="Delay" Value="60"><Memory CodeSegment="M-0005_A-0010-01-0001_RS-4-0" Offset="0" BitOffset="0"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="${refIdB}" RefId="M-0005_A-0010-01-0001_P-1"/></ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="${refIdB}"/></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+
+  const cfgB = parseAppConfig(xmlB);
+  const devB = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(devB, 0x4000, Buffer.from([0x00, 0x01, 0x00, 0x00])); // device holds 60 s (same as <Data>)
+  for (const obj of [1, 2, 3]) { devB.mem.set(0x5000 + obj * 0x10, 0); devB.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const allB = new Set([refIdB]);
+  const liveB = new Map([[refIdB, "86400"]]);
+  const rbBWithBase = await classify(cfgB).readState(asDev(devB), cfgB.mask, {
+    liveParams: liveB,
+    baseParams: new Map([[refIdB, "60"]]),
+    moduleInstances: [],
+    configFor: () => ({ shown: allB, active: allB, values: liveB }),
+  });
+  expect(rbBWithBase.paramBase.get(refIdB)).toBe("60"); // keeps previous baseline, never adopts "86400"
+  const rbBEmpty = await classify(cfgB).readState(asDev(devB), cfgB.mask, {
+    liveParams: liveB,
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: allB, active: allB, values: liveB }),
+  });
+  expect(rbBEmpty.paramBase.has(refIdB)).toBe(false);
+
+  const refId7 = "M-0005_A-0011-01-0001_P-1_R";
+  const xml7 = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="M-0005_A-0011-01-0001" ApplicationNumber="11" ApplicationVersion="1" MaskVersion="MV-0705" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="PackedTimeRB7">
+<Static>
+<Code><AbsoluteSegment Id="M-0005_A-0011-01-0001_AS-1" Address="16384" Size="4"><Data>${dataB64}</Data></AbsoluteSegment></Code>
+<ParameterTypes><ParameterType Id="M-0005_A-0011-01-0001_PT-t"><TypeTime SizeInBit="24" Unit="PackedDaysHoursMinutesAndSeconds"/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="M-0005_A-0011-01-0001_P-1" ParameterType="M-0005_A-0011-01-0001_PT-t" Text="Delay" Value="60"><Memory CodeSegment="M-0005_A-0011-01-0001_AS-1" Offset="0" BitOffset="0"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="${refId7}" RefId="M-0005_A-0011-01-0001_P-1"/></ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="${refId7}"/></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+
+  const cfg7 = parseAppConfig(xml7);
+  const dev7 = new MockReadDevice({ 1: 0x5010, 2: 0x5020 });
+  seedBytes(dev7, 16384, Buffer.from([0x00, 0x01, 0x00, 0x00]));
+  for (const obj of [1, 2]) { dev7.mem.set(0x5000 + obj * 0x10, 0); }
+  const all7 = new Set([refId7]);
+  const live7 = new Map([[refId7, "86400"]]);
+  const rb7WithBase = await classify(cfg7).readState(asDev(dev7), cfg7.mask, {
+    liveParams: live7,
+    baseParams: new Map([[refId7, "60"]]),
+    moduleInstances: [],
+    configFor: () => ({ shown: all7, active: all7, values: live7 }),
+  });
+  expect(rb7WithBase.paramBase.get(refId7)).toBe("60");
+  const rb7Empty = await classify(cfg7).readState(asDev(dev7), cfg7.mask, {
+    liveParams: live7,
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: all7, active: all7, values: live7 }),
+  });
+  expect(rb7Empty.paramBase.has(refId7)).toBe(false);
+
+  // A hidden packed TypeTime on System 7 whose default is refused must not be compared in hiddenDiffer against <Data>.
+  const xml7Hidden = xml7
+    .replace('Value="60"', 'Value="86400"')
+    .replace(`<ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="${refId7}"/></ParameterBlock></ChannelIndependentBlock>`, "");
+  const cfg7Hidden = parseAppConfig(xml7Hidden);
+  const dev7Hidden = new MockReadDevice({ 1: 0x5010, 2: 0x5020 });
+  seedBytes(dev7Hidden, 16384, Buffer.from([0x00, 0x05, 0x00, 0x00])); // differs from <Data> 00 01 00
+  for (const obj of [1, 2]) { dev7Hidden.mem.set(0x5000 + obj * 0x10, 0); }
+  const rb7Hidden = await classify(cfg7Hidden).readState(asDev(dev7Hidden), cfg7Hidden.mask, {
+    liveParams: new Map(),
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: new Set(), active: new Set(), values: new Map() }),
+  });
+  expect(rb7Hidden.hiddenDiffer).toBeUndefined();
+});

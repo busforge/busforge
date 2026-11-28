@@ -229,6 +229,15 @@ corpusDescribe("POST /flash: keepDrift wiring for params the flash can never wri
     expect(after.has(TEXT_REF)).toBe(false);
   });
 
+  test("a memory-backed TIME override is adopted after a verified flash (IMAGE_WRITABLE_BASES includes Time)", async () => {
+    const xml = catalogueXml("M-0083_A-0137-20-7EB2.xml.gz").replace('<TypeText SizeInBit="240" />', '<TypeTime SizeInBit="24" Unit="Seconds" minInclusive="0" maxInclusive="3600" />');
+    const TIME_REF = "M-0083_A-0137-20-7EB2_P-162_R-162";
+    const VALUE_REF = "M-0083_A-0137-20-7EB2_P-1_R-1";
+    const after = await flashTwo(xml, [[TIME_REF, "120"], [VALUE_REF, "1"]]);
+    expect(after.has(VALUE_REF)).toBe(false);
+    expect(after.has(TIME_REF)).toBe(false);
+  });
+
   test("a HIDDEN (inactive) override with a writable type keeps its drift chip; a visible one is adopted", async () => {
     const state = freshState();
     const { projectId, deviceId } = await m0081Project(state);

@@ -20,7 +20,7 @@ export function buildParameterImage(model: AppModel, lsm: number, instanceValues
     const v = instanceValues.get(ref.id) ?? param.value;
     if (v === undefined) continue;
     const type = model.types.get(param.typeId);
-    if (!type || !Number.isFinite(type.sizeInBit) || type.sizeInBit === 0) continue;
+    if (!type || (type.base !== "Time" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
     encode(img, param.offset, param.bitOffset, type, v);
   }
   return img;
@@ -29,8 +29,8 @@ export function buildParameterImage(model: AppModel, lsm: number, instanceValues
 // Read the parameter values back out of a memory image. Inverse of
 // buildParameterImage: same ref iteration and skip conditions, so the keys line
 // up with what buildParameterImage would write. Types the codec does not represent
-// (time, a colour outside the RGB space, other) are skipped (left to the caller's existing value). Keyed by
-// ParameterRef id.
+// (a colour outside the RGB space, other) or layouts encode() would refuse are
+// skipped (left to the caller's existing value). Keyed by ParameterRef id.
 export function decodeParameterImage(model: AppModel, lsm: number, img: Buffer): Map<string, string> {
   const out = new Map<string, string>();
   for (const ref of model.refs.values()) {
@@ -168,10 +168,10 @@ export const MAX_INT_BYTES = 6;
 export const byteWidth = (sizeInBit: number, bitOffset = 0): number => Math.max(1, Math.ceil((bitOffset + sizeInBit) / 8));
 
 // The config-layer types encode() can represent in the parameter image. MUST stay in sync with
-// encode() below: everything else (Time, a colour outside the RGB space, Other) writes nothing
+// encode() below: everything else (a colour outside the RGB space, Other) writes nothing
 // and therefore is never programmed by a flash. Consumers use this to avoid claiming
 // such a parameter as "programmed" (e.g. the post-flash baseline reset).
-export const IMAGE_WRITABLE_BASES: ReadonlySet<string> = new Set(["Value", "BinaryValue", "Number", "Float", "IPAddress", "Text"]);
+export const IMAGE_WRITABLE_BASES: ReadonlySet<string> = new Set(["Value", "BinaryValue", "Number", "Float", "IPAddress", "Text", "Time"]);
 export const imageWritableType = (t: { base: string; colorSpace?: string }): boolean =>
   IMAGE_WRITABLE_BASES.has(t.base) || (t.base === "Color" && t.colorSpace === "RGB");
 
@@ -280,8 +280,58 @@ function binaryValueBytes(type: ParamType, offset: number, bit: number, valStr: 
   return bytes;
 }
 
+// Packed TypeTime units (KNX TypeTime@Unit starting with "Packed").
+// Shown by ETS 6.4.1 full downloads and LoadedImage records (private corpus captures/ets-sweep/):
+//  - PackedDaysHoursMinutesAndSeconds, 24-bit, bit 0, BigEndian, 0..86399 s (< 24 h):
+//    three bytes [seconds, minutes, hours] (M-000C_A-1337-10-C0E0: 10->0a0000, 30->1e0000,
+//    60->000100, 300->000500, 900->000f00; M-0019_A-000C-11-DE9F-O00FC: 2->020000, 60->000100,
+//    600->000a00, 900->000f00, 3600->000001, 14400->000004). Values >= 86400 s (days >= 1) have no
+//    ETS capture (M-00C8 declares maxInclusive="691199" = 7d 23h 59m 59s, which points to 3-bit
+//    days + 5-bit hours in byte 2 rather than raw hours) and are refused.
+//  - PackedMinutesSecondsAndMilliseconds, 24-bit, bit 0, BigEndian:
+//    only 65535 ms -> 00 ff ff is shown (M-00C8_A-2104-30-BC42 active Access="None" union params
+//    UP-62/2548/5034/7520: manufacturer <Data> holds 17 85 01, which is 1 min 5 s 535 ms packed,
+//    yet ETS 6.4.1 overwrote it with 00 ff ff on the wire and in LoadedImage). Every other value
+//    (including user-facing durations such as 800 or 5000 ms) has no ETS capture and is refused
+//    rather than guessing plain big-endian over packed bytes.
+// Every other Packed* unit (such as PackedSecondsAndMilliseconds), width, bit offset, non-integer
+// or out-of-bounds offset, or little-endian byte order is refused rather than guessed.
+function packedTimeBytes(type: ParamType, offset: number, bit: number, valStr: string): Buffer {
+  const unit = type.timeUnit;
+  const where = `packed TypeTime parameter type ${type.id} (${unit ?? "unknown unit"}) at offset ${offset}`;
+  if (type.littleEndian) {
+    throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a ${where} in an application with little-endian parameters: its byte layout is not known`);
+  }
+  if (unit !== "PackedDaysHoursMinutesAndSeconds" && unit !== "PackedMinutesSecondsAndMilliseconds") {
+    throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: no ETS download shows how unit "${unit ?? ""}" is encoded`);
+  }
+  if (bit !== 0 || type.sizeInBit !== 24) {
+    throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: a ${type.sizeInBit}-bit field at bit ${bit} has no ETS-proven byte layout (only 24-bit at bit 0 is shown)`);
+  }
+  const trimmed = valStr.trim();
+  const v = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isSafeInteger(v) || v < 0) {
+    throw new ProductError("PARAM_VALUE_OUT_OF_RANGE", `${where}: value "${valStr}" is not a non-negative integer`);
+  }
+  if (unit === "PackedDaysHoursMinutesAndSeconds") {
+    if (v >= 86400) {
+      throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: value ${v} s (>= 24 h) has no ETS-proven byte layout in 24 bits (only 0..86399 s is shown)`);
+    }
+    return Buffer.from([v % 60, Math.floor(v / 60) % 60, Math.floor(v / 3600)]);
+  }
+  if (v !== 65535) {
+    throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: value ${v} ms has no ETS-proven byte layout (only 65535 ms as 00 ff ff is shown; manufacturer <Data> holds packed bytes)`);
+  }
+  return Buffer.from([0x00, 0xff, 0xff]);
+}
+
 export function encode(img: Buffer, offset: number, bit: number, type: ParamType, valStr: string): boolean {
-  if (!Number.isFinite(offset)) return false; // malformed memory (no/garbage Offset): no location to write
+  if (!Number.isFinite(offset)) {
+    if (type.base === "Time") {
+      throw new ProductError("PARAM_TIME_UNSUPPORTED", `packed TypeTime parameter type ${type.id} (${type.timeUnit ?? "unknown unit"}) has non-finite offset ${offset}`);
+    }
+    return false; // malformed memory (no/garbage Offset): no location to write
+  }
   if (type.base === "IPAddress") {
     if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `an IP address parameter in an application with little-endian parameters (offset ${offset}): its byte layout is not known`);
     const octets = parseIPv4(valStr);
@@ -307,6 +357,14 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
     bytes.copy(img, offset);
     return true;
   }
+  if (type.base === "Time") {
+    const bytes = packedTimeBytes(type, offset, bit, valStr);
+    if (!Number.isInteger(offset) || offset < 0 || offset + bytes.length > img.length) {
+      throw new ProductError("PARAM_TIME_UNSUPPORTED", `packed TypeTime parameter type ${type.id} (${type.timeUnit ?? "unknown unit"}) at offset ${offset}: invalid offset for ${bytes.length} bytes in ${img.length}-byte segment`);
+    }
+    bytes.copy(img, offset);
+    return true;
+  }
   if (type.base === "Float") {
     if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a float parameter in an application with little-endian parameters (offset ${offset}): its byte layout is not known`);
     const v = Number(valStr);
@@ -318,10 +376,9 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
     // Double); refuse to own the bytes rather than silently writing a wrong-sized value.
     return false;
   }
-  // Only Value (enum/restriction) and Number are integer-coded into the image. Time, Color
-  // and other types are NOT represented in the parameter image, so they must not be written
-  // here. Keeping this symmetric with decode is what prevents a numeric-looking value from
-  // being written as a bogus integer.
+  // Only Value (enum/restriction) and Number (including plain-unit TypeTime) are integer-coded
+  // into the image. Other types are NOT represented in the parameter image, so they must not be
+  // written here. Keeping this symmetric with decode prevents bogus integer writes.
   if (type.base !== "Value" && type.base !== "Number") return false;
   const v = Number(valStr);
   if (!Number.isFinite(v)) return false;
@@ -397,13 +454,26 @@ function decode(img: Buffer, offset: number, bit: number, type: ParamType): stri
     }
     return undefined;
   }
+  if (type.base === "Time") {
+    const unit = type.timeUnit;
+    if (type.littleEndian || bit !== 0 || type.sizeInBit !== 24 || !Number.isInteger(offset) || offset < 0 || offset + 3 > img.length) return undefined; // mirror encode's refusal
+    if (unit === "PackedDaysHoursMinutesAndSeconds") {
+      const sec = img[offset], min = img[offset + 1], hr = img[offset + 2];
+      if (sec >= 60 || min >= 60 || hr >= 24) return undefined;
+      return String(hr * 3600 + min * 60 + sec);
+    }
+    if (unit === "PackedMinutesSecondsAndMilliseconds") {
+      return img[offset] === 0x00 && img[offset + 1] === 0xff && img[offset + 2] === 0xff ? "65535" : undefined;
+    }
+    return undefined;
+  }
   if (type.base === "Float") {
     if (type.littleEndian) return undefined; // mirror encode's refusal
     if (type.sizeInBit === 32) return offset + 4 > img.length ? undefined : String(img.readFloatBE(offset));
     if (type.sizeInBit === 16) return offset + 2 > img.length ? undefined : String(decodeDpt9(img.readUInt16BE(offset)));
     return undefined; // unknown float width: no codec (mirrors encode's refusal)
   }
-  if (type.base !== "Value" && type.base !== "Number") return undefined; // time/other
+  if (type.base !== "Value" && type.base !== "Number") return undefined; // other
   const { sizeInBit } = type;
   const span = byteWidth(sizeInBit, bit);
   if (span > MAX_INT_BYTES || offset + span > img.length) return undefined; // mirror encode's refusal

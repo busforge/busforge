@@ -473,12 +473,31 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
   operation (`PARAM_RAW_DATA_UNSUPPORTED`), and on a device never programmed from this project the
   parameter flash refuses one in use at any value: it would keep the unit's bytes there.
 
-- **`TypeTime` is a raw unsigned integer for plain units** (seconds, milliseconds), and ETS stores it
-  exactly that way (hardware-confirmed: a 60-second duration is stored as `0x003C`). Treating it as an
-  unrepresentable "other" type leaves its bytes at the default instead. **Packed `TypeTime` units**
-  are different: ETS downloads of 24-bit `PackedDaysHoursMinutesAndSeconds` parameters show packed
-  `[seconds, minutes, hours]` bytes rather than a raw big-endian integer; encoding packed units (and
-  verifying or refusing other packed units) is still open (see [roadmap.md](roadmap.md)).
+- **`TypeTime` is a raw unsigned integer for plain units** (seconds, minutes, hours, milliseconds,
+  ten-millisecond and hundred-millisecond steps; hardware-confirmed for seconds: a 60-second duration
+  is stored as `0x003C`). **Packed `TypeTime` units** (`Unit="Packed*"`) follow what ETS captures show
+  and refuse everything else:
+  - **24-bit `PackedDaysHoursMinutesAndSeconds`** (bit offset 0, big-endian parameter byte order,
+    durations below 24 hours, `0..86399` s) is encoded as three bytes `[seconds, minutes, hours]`
+    (for example `30` s as `1E 00 00`, `60` s as `00 01 00`, `300` s as `00 05 00`, `3600` s as
+    `00 00 01`, `14400` s as `00 00 04`, shown by ETS downloads of Merten and Gewiss sensors) and
+    decodes back to total seconds when each component is in range (`seconds < 60`, `minutes < 60`,
+    `hours < 24`). Values of 24 hours or more (`>= 86400` s) are refused (`PARAM_TIME_UNSUPPORTED`)
+    because no ETS download exercises `days >= 1` to prove whether byte 2 packs 3-bit days with
+    5-bit hours or holds raw hours.
+  - **24-bit `PackedMinutesSecondsAndMilliseconds`** (bit offset 0, big-endian parameter byte
+    order): only `65535` ms as `00 FF FF` is accepted and decoded back, matching ETS's download of
+    four active `Access="None"` union parameters on a B.E.G. push-button interface (where the
+    manufacturer's `<Data>` holds `17 85 01` (`1 min 5 s 535 ms` packed), while ETS overwrote it
+    with `00 FF FF`). Every other value (including user-facing durations such as `800` or `5000` ms)
+    is refused (`PARAM_TIME_UNSUPPORTED`) on write and skipped on read-back until an ETS download of
+    a non-`65535` value proves whether ETS writes packed bytes or a plain integer.
+  - Any other `Packed*` unit (such as `PackedSecondsAndMilliseconds`), width other than 24 bits,
+    non-zero bit offset, or invalid/out-of-bounds offset is refused (`PARAM_TIME_UNSUPPORTED`), and
+    any packed `TypeTime` under `ParameterByteOrder="LittleEndian"` is refused
+    (`PARAM_BYTE_ORDER_UNSUPPORTED`). Non-integer or negative values are refused
+    (`PARAM_VALUE_OUT_OF_RANGE`). On read-back, refused packed-time parameters are excluded from
+    device comparison rather than failing the read or marking the field in sync.
 - **`TypeIPAddress` carries no `SizeInBit`.** It is a 4-byte host address written as
   big-endian octets, so the width is pinned to 32 rather than read from the XML.
 - **Signedness must be tested exactly.** KNX writes `TypeNumber@Type` as `signedInt` or

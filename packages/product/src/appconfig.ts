@@ -596,9 +596,10 @@ function parseTypes(staticKids: ONode[]): Map<string, CfgType> {
     else if (tag === "TypeFloat") base = "Float";
     else if (tag === "TypeText") base = "Text";
     else if (tag === "TypeColor") base = "Color";
-    // TypeTime is a raw unsigned integer (a count of Unit, e.g. Seconds); the image
-    // codec already encodes it as Number (see imageBase). TypeIPAddress is a 4-byte
-    // host address stored as a dotted-quad string; ETS omits SizeInBit, so pin it to 32.
+    // TypeTime is a raw unsigned integer for plain units (e.g. Seconds, projected as Number
+    // in imageBase) and a packed time codec for Packed* units (projected as Time).
+    // TypeIPAddress is a 4-byte host address stored as a dotted-quad string; ETS omits
+    // SizeInBit, so pin it to 32.
     else if (tag === "TypeTime") base = "Time";
     else if (tag === "TypeIPAddress") base = "IPAddress";
     // KNX TypeNumber@Type is "signedInt" / "unsignedInt". Test for signedness

@@ -20,7 +20,8 @@ export type ParamBase = "Value" | "BinaryValue" | "Number" | "Float" | "Text" | 
 // it declares none.
 // binaryValues: for a BinaryValue type, each enumeration value's bytes (absent where an enumeration
 // declares none).
-export interface ParamType { id: string; base: ParamBase; sizeInBit: number; signed: boolean; littleEndian?: boolean; zeroTerminate?: boolean; textEncoding?: string; binaryValues?: Map<number, Buffer>; }
+// timeUnit: for a packed TypeTime (base "Time"), the ETS TypeTime@Unit (e.g. "PackedDaysHoursMinutesAndSeconds").
+export interface ParamType { id: string; base: ParamBase; sizeInBit: number; signed: boolean; littleEndian?: boolean; zeroTerminate?: boolean; textEncoding?: string; binaryValues?: Map<number, Buffer>; timeUnit?: string; }
 export interface Param { id: string; typeId: string; value?: string; codeSegment?: string; offset?: number; bitOffset: number; }
 export interface ParamRef { id: string; paramId: string; value?: string; }
 export interface Segment { id: string; lsm: number; size: number; data: Buffer; }
@@ -36,14 +37,14 @@ const hex = (s: string) => parseInt(s, 16);
 
 // Map the config layer's richer type to the image codec's base: Float = DPT codec, Value/Number =
 // integer, BinaryValue = the chosen enumeration's bytes, IPAddress = four octets, Text = its characters,
-// Color = a colour in the RGB space as three bytes; everything else is not represented in the image.
-function imageBase(t: { base: CfgType["base"]; kind: string; colorSpace?: string }): ParamBase {
-  // TypeTime (durations/periods) has no float or enum semantics: ETS stores it in the
-  // parameter image as a plain unsigned integer, so encode it as Number. The config
-  // layer keeps it as "Other" (still surfaced as an unsupported row in the UI) until
-  // proper Time editing exists; only the image projection treats it numerically.
-  // Hardware-verified on M-008E (a 16-bit TypeTime value 60 -> 0x003C matched).
-  if (t.kind === "TypeTime") return "Number";
+// Color = a colour in the RGB space as three bytes, Time = a packed TypeTime unit; everything else is
+// not represented in the image.
+function imageBase(t: { base: CfgType["base"]; kind: string; colorSpace?: string; unit?: string }): ParamBase {
+  // Plain TypeTime units (Seconds, Minutes, Hours, Milliseconds, ...) are stored by ETS as
+  // plain unsigned integers, so project them to Number (hardware-verified on M-008E: 16-bit
+  // value 60 -> 0x003C). Packed TypeTime units (Unit="Packed*") have unit-specific layouts
+  // and keep base "Time" so encode()/decode() handle proven ones and refuse unproven ones.
+  if (t.kind === "TypeTime") return t.unit?.startsWith("Packed") ? "Time" : "Number";
   switch (t.base) {
     case "Float": return "Float";
     case "Number": return "Number";
@@ -80,6 +81,7 @@ function paramType(app: AppConfig, t: CfgType): ParamType {
     ...(base === "Text" && app.textParameterZeroTerminate ? { zeroTerminate: true } : {}),
     ...(base === "Text" && app.textParameterEncoding !== undefined ? { textEncoding: app.textParameterEncoding.toLowerCase() } : {}),
     ...(base === "BinaryValue" ? { binaryValues: new Map(t.enums.flatMap((e) => (e.binary ? [[e.value, e.binary] as [number, Buffer]] : []))) } : {}),
+    ...(base === "Time" && t.unit !== undefined ? { timeUnit: t.unit } : {}),
   };
 }
 

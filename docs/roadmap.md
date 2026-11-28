@@ -77,10 +77,17 @@ depends on is hardware-proven.
   builders is still open, and operations that would have to write one away from its default or from
   what the device holds are refused (`PARAM_RAW_DATA_UNSUPPORTED`)
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
-- **Packed `TypeTime` units.** ETS downloads of applications with 24-bit `TypeTime` parameters using
-  `PackedDaysHoursMinutesAndSeconds` show that ETS encodes them as packed `[seconds, minutes, hours]`
-  bytes rather than a big-endian integer; encoding `PackedDaysHoursMinutesAndSeconds` (and verifying
-  or refusing other packed `TypeTime` units) is still open
+- **Packed `TypeTime` units beyond ETS-proven cases.** 24-bit big-endian
+  `PackedDaysHoursMinutesAndSeconds` (`0..86399` s) encodes and reads back as `[seconds, minutes, hours]`,
+  and 24-bit big-endian `PackedMinutesSecondsAndMilliseconds` accepts only the ETS-shown `65535` ms as
+  `00 FF FF` (observed on four active `Access="None"` union parameters of a B.E.G. push-button interface,
+  where manufacturer `<Data>` holds packed bytes `17 85 01` (`1 min 5 s 535 ms`), while ETS overwrote
+  them with `00 FF FF`). Still unproven and refused (`PARAM_TIME_UNSUPPORTED` /
+  `PARAM_BYTE_ORDER_UNSUPPORTED`): `PackedMinutesSecondsAndMilliseconds` for every value other than
+  `65535` (such as user-facing `800` or `5000` ms, where a capture is needed to prove whether ETS writes
+  packed bytes or a plain integer), `PackedDaysHoursMinutesAndSeconds` with `days >= 1` (`>= 86400` s),
+  `PackedSecondsAndMilliseconds`, widths other than 24 bits (such as 16-bit
+  `PackedMinutesSecondsAndMilliseconds`), non-zero bit offsets, and `ParameterByteOrder="LittleEndian"`
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
 - **Hidden `Access="None"` defaults under `MinEtsVersion="5.0"`.** Where an application has
   `MinEtsVersion="5.0"` and no `DownloadInvisibleParameters`, ETS writes inactive `Access="None"`

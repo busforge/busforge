@@ -20,9 +20,9 @@ import { catalogueXml, listCatalogue } from "../../../tools/corpus.ts";
 export const REAL_DIR = join(import.meta.dir, "fixtures", "real");
 const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
-// The image-model bases a healthy projection can produce (TypeTime is folded into
-// Number; IPAddress is a 4-byte host address).
-export const IMAGE_BASES = new Set(["Value", "BinaryValue", "Number", "Float", "Text", "IPAddress", "Color", "Other"]);
+// The image-model bases a healthy projection can produce (plain TypeTime folds into
+// Number, packed TypeTime keeps Time; IPAddress is a 4-byte host address).
+export const IMAGE_BASES = new Set(["Value", "BinaryValue", "Number", "Float", "Text", "Time", "IPAddress", "Color", "Other"]);
 // The config-layer bases the parser can produce.
 export const CONFIG_BASES = new Set(["Value", "BinaryValue", "Number", "Float", "Color", "Text", "Time", "IPAddress", "Other"]);
 
@@ -52,7 +52,7 @@ export function snapshot(xml: string): AppSnapshot {
   const app = parseAppConfig(xml);
   const model = parseApplication(xml);
   // Canonical, order-independent serialization of the byte-relevant model.
-  const types = [...model.types.values()].map((t) => `${t.id}|${t.base}|${t.sizeInBit}|${t.signed}`).sort();
+  const types = [...model.types.values()].map((t) => `${t.id}|${t.base}|${t.sizeInBit}|${t.signed}${t.timeUnit ? `|${t.timeUnit}` : ""}`).sort();
   const params = [...model.params.values()].map((p) => `${p.id}|${p.typeId}|${p.offset ?? ""}|${p.bitOffset}|${p.value ?? ""}|${p.codeSegment ?? ""}`).sort();
   const refs = [...model.refs.values()].map((r) => `${r.id}|${r.paramId}|${r.value ?? ""}`).sort();
   const segs = model.segments.map((s) => `${s.id}|${s.lsm}|${s.size}|${sha(s.data.toString("base64"))}`).sort();
