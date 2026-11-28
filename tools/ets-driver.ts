@@ -66,7 +66,12 @@
 // refusal or a lingering non-ETS window restarts ETS and runs the row once more; an unknown dialog (WPF modal or native
 // Win32/Wine popup) ends the row driver-failed with its screenshot and closes the dialog (or restarts ETS, always when
 // a download was active); a bench host that does not answer, a KNX-ID login ETS asks for, an online catalogue that does not answer or an
-// ETS that cannot be started or brought back pauses the batch: it ends early (exit 3) and the row runs again on resume. A catalogue unit's row that ETS fails on
+// ETS that cannot be started or brought back pauses the batch: it ends early (exit 3) and the row runs again on resume.
+// A cascade of consecutive driver-failed rows without ETS progress (3 with the same normalized driver message or 5 of
+// any kind, stepCascade; offline refusals before ETS is touched are neutral) also pauses the batch early (exit 3),
+// recording the pause reason (with the streak's applications) in batch.log and the tripping row's batch-result.json;
+// unlike a single-row pause, the streak's rows keep their driver-failed results (rerun with --rerun or --rerun-failed),
+// and the breaker starts fresh on every run/resume. A catalogue unit's row that ETS fails on
 // a `Required data mismatch` runs again with what ETS required (the identity loop, learnIdentity), at most
 // IDENTITY_ROUNDS times. A hardware whose second program is no PEI program ends driver-refused (no row of the list has one).
 // --inject-kill and --inject-dialog kill ETS, or open its project details dialog, in that application's row once the
@@ -85,7 +90,7 @@ import { extractAppPrograms, loadKnxproj, readAppProgram } from "../packages/pro
 import { parseAppConfig } from "../packages/product/src/index.ts";
 import { catalogueXml, CORPUS_ENV, CORPUS_FILES, corpusRoot } from "./corpus.ts";
 import { deviceConfiguration, deviceRows, dialogue, dialogueDifferences } from "./etsdiff.ts";
-import { appendLog, BATCH_LOG, batchRows, CATALOGUE_LIST_FORMAT, classifyFailure, clearRowDir, heartbeatLine, loggedRows, moveAttempt, planBatch, RESULT_FORMAT, rowDirOf, rowLine, summary, UNKNOWN_DIALOG, VARIANT, writeResult, type Attempt, type FailureClass, type RowKind, type RowResult } from "./ets-batch.ts";
+import { appendLog, BATCH_LOG, batchRows, CATALOGUE_LIST_FORMAT, classifyFailure, clearRowDir, heartbeatLine, INITIAL_CASCADE, loggedRows, moveAttempt, oneLine, planBatch, RESULT_FORMAT, rowDirOf, rowLine, stepCascade, summary, UNKNOWN_DIALOG, VARIANT, writeResult, type Attempt, type FailureClass, type RowKind, type RowResult } from "./ets-batch.ts";
 import type { CatalogueList, Row as ListRow } from "./ets-catalogue.ts";
 import { reduceProjectExport } from "./ets-export-reduce.ts";
 import { ETS_TASK_FAILED, etsOutcome, refusalsAfterRestart, ROW_FILES, ROW_FORMAT, runState, simRefusals, type EtsOutcome, type RowConfiguration, type RowSpec } from "./ets-sweep.ts";
@@ -2283,7 +2288,6 @@ interface BatchOptions {
   simulator: string; project: string; productStore?: string; noPrecheck: boolean; injectKill?: string; injectDialog?: string;
 }
 
-const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 const yieldEventLoop = () => new Promise<void>((r) => setTimeout(r, 0));
 
 // Relative path of an application's XML inside ETS's local ProductStore: M-XXXX/M-XXXX_A-.../A.
@@ -2374,7 +2378,7 @@ async function batchRow(row: ListRow, b: BatchOptions, inject: RowOptions["injec
     mkdirSync(dir, { recursive: true });
     const why = `the hardware's second program ${second.map((p) => `${p.application} (${p.programType ?? "not loaded"})`).join(", ")} is no PEI program; a row downloads one application`;
     writeFileSync(join(dir, "driver-refused.txt"), `${why}\n`);
-    return result("driver-refused", why);
+    return result("driver-refused", why, { offline: true });
   }
   if (!b.noPrecheck && !inject) {
     const pre = await batchRowPrecheck(row, (m, a) => readProductStoreApp(m, a, b.productStore));
@@ -2386,7 +2390,7 @@ async function batchRow(row: ListRow, b: BatchOptions, inject: RowOptions["injec
       console.error(`sim-refused (offline pre-check): ${pre.refused}`);
       const minutes = (Date.now() - t0) / 60_000;
       attempts.push({ kind: "sim-refused", why: pre.refused, minutes });
-      return result("sim-refused", pre.refused, { minutes });
+      return result("sim-refused", pre.refused, { minutes, offline: true });
     }
     if (pre.fallback) {
       const failure = classifyFailure(pre.fallback);
@@ -2457,14 +2461,21 @@ export function writtenRowKind(outcome: { kind: "completed" } | { kind: "ets-fai
   return why ? { kind: outcome.kind, why } : { kind: outcome.kind };
 }
 
-async function runBatch(b: BatchOptions): Promise<number> {
+export async function runBatch(
+  b: BatchOptions,
+  deps: {
+    checkAwake?: () => Promise<void>;
+    runOne?: typeof batchRow;
+    installSignals?: boolean;
+  } = {},
+): Promise<number> {
   const list = JSON.parse(readFileSync(b.list, "utf8")) as CatalogueList;
   const format: unknown = list.format;
   if (format !== CATALOGUE_LIST_FORMAT) throw new Error(`${b.list} is of format ${String(format)}, not ${CATALOGUE_LIST_FORMAT}`);
   const rows = batchRows(list, { only: b.only, from: b.from, count: b.count });
   for (const a of b.rerun) if (!rows.some((r) => r.application === a)) throw new Error(`--rerun ${a} is no row of the batch`);
   mkdirSync(b.out, { recursive: true });
-  await hostKeptAwake();
+  await (deps.checkAwake ?? hostKeptAwake)();
   const plan = planBatch(b.out, rows, { kinds: b.rerunFailed ? ["driver-failed"] : [], applications: b.rerun });
   // A failure on purpose needs a row that runs.
   for (const a of [b.injectKill, b.injectDialog]) if (a !== undefined && !plan.run.some((r) => r.application === a)) throw new Error(`${a} is no row this batch runs (not in it, or it has a result)`);
@@ -2483,8 +2494,16 @@ async function runBatch(b: BatchOptions): Promise<number> {
       process.exit(sig === "SIGINT" ? 130 : 143);
     });
   };
-  process.on("SIGINT", () => stopped("SIGINT"));
-  process.on("SIGTERM", () => stopped("SIGTERM"));
+  const onSigint = () => stopped("SIGINT");
+  const onSigterm = () => stopped("SIGTERM");
+  const signals = deps.installSignals ?? true;
+  if (signals) {
+    process.on("SIGINT", onSigint);
+    process.on("SIGTERM", onSigterm);
+  }
+  const runOne = deps.runOne ?? batchRow;
+  // Cascade circuit-breaker state is scoped to this run: resuming a paused batch always starts fresh.
+  let cascade = INITIAL_CASCADE;
   try {
     for (const row of plan.run) {
       if (stopping) return 1;
@@ -2492,20 +2511,33 @@ async function runBatch(b: BatchOptions): Promise<number> {
       const aside = clearRowDir(b.out, row.application, new Date().toISOString().replace(/[:.]/g, "-"));
       if (aside) say(`${row.application}: what an earlier run left is moved to ${aside}`);
       const inject = row.application === b.injectKill ? "kill" : row.application === b.injectDialog ? "dialog" : undefined;
-      const r = await batchRow(row, b, inject);
+      const r = await runOne(row, b, inject);
       if (stopping) return 1;
       if ("pause" in r) {
         say(`paused at row ${at.n}/${rows.length} ${row.application} (${"reason" in r.pause ? r.pause.reason : r.pause.kind}): ${r.pause.why}`);
         return 3;
       }
-      writeResult(b.out, r);
-      say(rowLine(at.n, rows.length, r));
+      const next = stepCascade(cascade, r);
+      cascade = next.state;
+      const recorded = next.trip ? { ...r, paused: next.trip.why } : r;
+      writeResult(b.out, recorded);
+      say(rowLine(at.n, rows.length, recorded));
+      if (next.trip) {
+        say(`paused at row ${at.n}/${rows.length} ${row.application} (cascade): ${next.trip.why}`);
+        return 3;
+      }
     }
   } catch (e) {
     // Whatever breaks the batch itself is in its log, the row without a result.
     say(`stopped at row ${at.n}/${rows.length} ${at.application} by an error of the batch: ${e instanceof Error ? e.message : String(e)}`);
     throw e;
-  } finally { clearInterval(heartbeat); }
+  } finally {
+    clearInterval(heartbeat);
+    if (signals && !stopping) {
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+    }
+  }
   say(`batch done: ${summary(loggedRows(readFileSync(join(b.out, BATCH_LOG), "utf8")).filter((l) => rows.some((r) => r.application === l.application)))}`);
   return 0;
 }
