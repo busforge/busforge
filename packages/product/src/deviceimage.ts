@@ -213,7 +213,10 @@ export interface DeviceSegmentImage { id: string; address: number; size: number;
 // `refused`: ParameterRefs skipped in read-back mode (`textRefusals: "skip"`) because the codec
 // refused them; read-back excludes them from device comparison so `<Data>` never launders a refused
 // project value as in sync.
-export interface DeviceSegmentTarget extends DeviceSegmentImage { owned: number[]; verify: number[]; constant: number[]; constants: ConstantPlacement[]; hidden: number[]; dataBits?: number[]; refused: Set<string> }
+// `hiddenRefused`: ParameterRefs skipped in read-back mode because their hidden-parameter rule
+// refused; read-back excludes them only when they are also inactive on the device (or without
+// `configFor`), so a parameter that is active on the device is never dropped.
+export interface DeviceSegmentTarget extends DeviceSegmentImage { owned: number[]; verify: number[]; constant: number[]; constants: ConstantPlacement[]; hidden: number[]; dataBits?: number[]; refused: Set<string>; hiddenRefused: Set<string> }
 
 // A constant parameter placed in a segment: its ParameterRef and the bits it holds there.
 export interface ConstantPlacement { paramRefId: string; paramId: string; offset: number; bitOffset: number; sizeInBit: number }
@@ -348,10 +351,11 @@ function absoluteSegmentTargets(
     const hidden = new Array<number>(seg.size).fill(0), placed = new Array<number>(seg.size).fill(0);
     const activeBits = new Array<number>(seg.size).fill(0);
     const refused = new Set<string>();
+    const hiddenRefused = new Set<string>();
     const unionWrites: UnionWrites = new Map();
     const contested = opts.textRefusals === "skip" ? new Array<number>(seg.size).fill(0) : null;
-    // The user-facing parameters the configuration does not show, decided once every active one is written.
-    const unshown: { refId: string; param: Param; type: ParamType; bits: number; plain: boolean; value?: string }[] = [];
+    // The parameters the configuration does not show, decided once every active one is written.
+    const unshown: { refId: string; param: Param; type: ParamType; bits: number; plain: boolean; value?: string; accessNone: boolean }[] = [];
     for (const ref of model.refs.values()) {
       const param = model.params.get(ref.paramId);
       if (!param || param.codeSegment !== segId || param.offset === undefined) continue;
@@ -361,11 +365,11 @@ function absoluteSegmentTargets(
       if (sized) markOwned(v === undefined ? hidden : placed, [], param.offset, param.bitOffset, type!.sizeInBit, seg.size, false);
       const bits = type && type.base !== "Color" && sized ? type.sizeInBit : colorBits(app, param.typeId) ?? 8;
       // A module instance's parameter and ref are the ModuleDef's, with the instance in their ids.
-      const cfgParam = app.params.get(ref.paramId.replace(INSTANCE, "")), access = app.refs.get(ref.id.replace(INSTANCE, ""))?.access;
-      if (v === undefined && type && cfgParam && cfgParam.access !== "None" && access !== "None" && !shown.has(ref.paramId)) {
+      const cfgParam = app.params.get(ref.paramId.replace(INSTANCE, "")), cfgRef = app.refs.get(ref.id.replace(INSTANCE, ""));
+      if (v === undefined && type && cfgParam && !shown.has(ref.paramId)) {
         const plain = (sized || type.base === "Time") && type.base !== "Color" && type.base !== "Text" && !cfgParam.union && !INSTANCE.test(ref.id);
         const defVal = cfgParam.baseValueArg !== undefined ? effectiveParamDefault(app, ref.id, instances) : (param.value ?? cfgParam.value);
-        unshown.push({ refId: ref.id, param, type, bits, plain, value: defVal });
+        unshown.push({ refId: ref.id, param, type, bits, plain, value: defVal, accessNone: isAccessNone(cfgParam, cfgRef) });
       }
       // An active parameter's bits, and those of one a <ParameterCalculation> sets (ETS computes it, Busforge
       // does not), are not the image's <Data> to write.
@@ -440,9 +444,12 @@ function absoluteSegmentTargets(
     // Two such defaults on the same bits that disagree are refused: which one ETS writes is not shown.
     const defaulted = new Array<number>(seg.size).fill(0);
     const skippedHidden = new Array<number>(seg.size).fill(0);
-    for (const u of unshown) {
+    // Check user-facing hidden parameters before Access="None" ones so refusal messages stay on user-facing refs first.
+    const orderedUnshown = [...unshown.filter((u) => !u.accessNone), ...unshown.filter((u) => u.accessNone)];
+    for (const u of orderedUnshown) {
       const rule = hiddenRules.get(u.param.id)!;
-      if (rule === "template" || holdsBits(activeBits, u.param, u.bits)) continue;
+      const ov = bitOverlap(activeBits, u.param, u.bits);
+      if (rule === "template" || ov.kind === "full") continue;
       let written: Buffer | null;
       if (rule === "default" && u.plain && u.type.base === "Time" && u.param.offset !== undefined && u.value !== undefined) {
         const trial = Buffer.from(img);
@@ -461,21 +468,26 @@ function absoluteSegmentTargets(
       } else {
         written = u.type.base === "Color" ? null : withValue(img, u.param, u.type, u.value);
       }
-      if (rule === "default" && u.plain && written && !holdsBits(defaulted, u.param, u.bits)) {
+      if (ov.kind === "none" && rule === "default" && u.plain && written && !holdsBits(defaulted, u.param, u.bits)) {
         written.copy(img);
         markOwned(defaulted, [], u.param.offset!, u.param.bitOffset, u.bits, seg.size, false);
         continue;
       }
-      if (rule === "default" && u.plain && written?.equals(img)) continue;
-      if (opts.textRefusals === "skip") {
-        if (u.type.base === "Time" && !written && u.param.offset !== undefined && Number.isFinite(u.type.sizeInBit) && u.type.sizeInBit > 0) {
-          refused.add(u.refId);
-          markOwned(skippedHidden, [], u.param.offset, u.param.bitOffset, u.type.sizeInBit, seg.size, false);
+      if (ov.kind === "none" && rule === "default" && u.plain && written?.equals(img)) continue;
+      const differs = !written || (ov.kind === "partial"
+        ? ov.mine.some((m, i) => { const free = m & ~activeBits[i]; return free !== 0 && ((written[i] ^ img[i]) & free) !== 0; })
+        : !written.equals(img));
+      if (differs) {
+        if (opts.textRefusals === "skip") {
+          if (u.type.base === "Time" && !written) refused.add(u.refId);
+          else hiddenRefused.add(u.refId);
+          if (u.param.offset !== undefined && Number.isFinite(u.bits) && u.bits > 0) {
+            for (let i = 0; i < seg.size; i++) skippedHidden[i] |= ov.mine[i] & ~activeBits[i];
+          }
+          continue;
         }
-        continue;
-      }
-      if (!written || !written.equals(img)) {
         throw hiddenRefusal(u.refId, `offset ${u.param.offset} of ${segId}`, rule !== "default" ? rule.refuse
+          : ov.kind === "partial" ? "it partially overlaps an active parameter on the same byte, and no ETS download shows whether ETS writes its uncovered bits at its default"
           : u.plain && written ? "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes"
           : "no ETS download shows whether ETS writes a hidden union member, module parameter, text or colour at its default");
       }
@@ -485,7 +497,7 @@ function absoluteSegmentTargets(
     // ETS's partial download writes there, so a write keeps the unit's bits.
     const dataBits = activeBits.map((a, i) => (i < seg.data.length ? ~a & 0xff : 0));
     if (contested) for (const [i, c] of contested.entries()) { owned[i] &= ~c; verify[i] &= ~c; constant[i] &= ~c; }
-    out.push({ id: segId, address: seg.address, size: seg.size, bytes: img, owned, verify, constant, constants: placements, hidden: hidden.map((h, i) => h & ~placed[i] & ~skippedHidden[i] & 0xff), dataBits, refused });
+    out.push({ id: segId, address: seg.address, size: seg.size, bytes: img, owned, verify, constant, constants: placements, hidden: hidden.map((h, i) => h & ~placed[i] & ~skippedHidden[i] & 0xff), dataBits, refused, hiddenRefused });
   }
   return { out: out.sort((a, b) => a.address - b.address), taken };
 }
@@ -529,23 +541,31 @@ function absoluteSegmentTargets(
 // download shows the combination; the others refuse, and the builders refuse them only where the two answers
 // differ in a byte. `rejected`: every placement of the parameter lies in a branch of a choose ETS evaluated and
 // did not take. Shown:
-//  - System B, no option, MinEtsVersion 5 or later: the default. GVS AMMA, MDT IP Interface/Router, MEAN WELL
-//    PSU (ETS captures and ETS's download records, private corpus); a parameter in no block (bussard's synthetic
-//    `syn-hidden-default`, 6.0).
-//  - System B, no option, MinEtsVersion 4: the template (`syn-relseg-dataless-hidden`, 4.0: 00 00 on a segment
-//    without <Data>, neither the default nor the fill).
-//  - System B, "None": the template for a rejected parameter. Theben MIX 2 (a JMG 4 T with its second extension
-//    slot empty: offset 1129, P-63, left at 00 in the full download; offset 1201, P-36, absent from its
-//    parameter download; captures/mix2-jmg4t-ets6log-fulldownload.txt and -partial-params.txt) and Jung
-//    400021SE (captures and download records).
-//  - System B, LegacyPatchAlways under "None" or "Background", outside a branch ETS evaluated and did not take:
-//    the default. The MIX 2's P-202, gated by a choose on an unset Merker; `syn-legacy-patch-always` and
-//    `syn-param-calculation` under "Background", in no block.
-//  - System 7, "Background": the template. Every System 7 application in the corpus (ETS captures).
-//  - System 7, no option: the default from MinEtsVersion 5 (`syn-s7-hidden-default`, 6.0), the template at 4
-//    (`syn-s7-hidden-default-ets4`, `-p11`, 4.0).
+//  - System B, no option, MinEtsVersion 5 or later: the default (including Access="None" parameters without
+//    LegacyPatchAlways: Arcus-eds M-0076_A-002C-01-0748 P-23, M-018A_A-0002-11-CB24 P-1401..P-1694,
+//    M-014B/M-0160 dataless segments, and ParameterRef/@Access="None" on M-023F/M-0048/M-0085). GVS AMMA,
+//    MDT IP Interface/Router, MEAN WELL PSU (ETS captures and ETS's download records, private corpus);
+//    a parameter in no block (bussard's synthetic `syn-hidden-default`, 6.0).
+//  - System B, no option, MinEtsVersion 4: the template for user-facing parameters (`syn-relseg-dataless-hidden`,
+//    4.0: 00 00 on a segment without <Data>, neither the default nor the fill); Access="None" refuses.
+//  - System B, "None": the template for a rejected parameter (including Access="None": Theben MIX 2).
+//    Theben MIX 2 (a JMG 4 T with its second extension slot empty: offset 1129, P-63, left at 00 in the full
+//    download; offset 1201, P-36, absent from its parameter download; captures/mix2-jmg4t-ets6log-fulldownload.txt
+//    and -partial-params.txt) and Jung 400021SE (captures and download records).
+//  - System B, LegacyPatchAlways (non-Access="None") under "None" or "Background", outside a branch ETS evaluated
+//    and did not take: the default. The MIX 2's P-202, gated by a choose on an unset Merker;
+//    `syn-legacy-patch-always` and `syn-param-calculation` under "Background", in no block.
+//  - System 7, "Background": the template (including Access="None"). Every System 7 application in the corpus
+//    (ETS captures).
+//  - System 7, no option: for user-facing parameters, the default from MinEtsVersion 5 (`syn-s7-hidden-default`,
+//    6.0) and the template at 4 (`syn-s7-hidden-default-ets4`, `-p11`, 4.0); Access="None" refuses.
+// Conservative Access="None" check for hidden-parameter rules: either Parameter/@Access="None" or
+// ParameterRef/@Access="None" marks the ref as Access="None", so mixed Parameter/@Access="None" +
+// ParameterRef/@Access="ReadWrite" stays refused on unproven combinations.
+const isAccessNone = (param?: { access?: string }, ref?: { access?: string }): boolean =>
+  param?.access === "None" || ref?.access === "None";
 export type HiddenWrite = "default" | "template" | { refuse: string };
-export function hiddenParameterRule(app: AppConfig, p: { rejected: boolean; patchAlways: boolean }): HiddenWrite {
+export function hiddenParameterRule(app: AppConfig, p: { rejected: boolean; patchAlways: boolean; accessNone: boolean }): HiddenWrite {
   const family = maskInfo(app.mask).family;
   const option = app.downloadInvisibleParameters;
   const minEts = /^\s*(\d+)/.exec(app.minEtsVersion ?? "")?.[1];
@@ -554,17 +574,25 @@ export function hiddenParameterRule(app: AppConfig, p: { rejected: boolean; patc
   const refuse = (what: string): HiddenWrite => ({ refuse: `no ETS download shows whether ETS writes ${what} at its default on ${family} with ${declared}` });
   if (family === "system-b") {
     if (p.patchAlways) {
+      if (p.accessNone) return refuse('a hidden Access="None" LegacyPatchAlways parameter');
       if (option === undefined) return major !== undefined && major >= 5 ? "default" : refuse("a hidden LegacyPatchAlways parameter");
       return (option === "None" || option === "Background") && !p.rejected ? "default" : refuse(`a hidden LegacyPatchAlways parameter${p.rejected ? " in a branch it evaluated and did not take" : ""}`);
     }
-    if (option === undefined) return major !== undefined && major >= 5 ? "default" : major === 4 ? "template" : refuse("a parameter the configuration does not show");
+    if (option === undefined) {
+      if (major !== undefined && major >= 5) return "default";
+      if (major === 4) return p.accessNone ? refuse('a hidden Access="None" parameter') : "template";
+      return refuse("a parameter the configuration does not show");
+    }
     if (option === "None" && p.rejected) return "template";
     return refuse("a parameter the configuration does not show");
   }
   if (family === "system-7") {
-    if (p.patchAlways) return refuse("a hidden LegacyPatchAlways parameter");
+    if (p.patchAlways) return refuse(p.accessNone ? 'a hidden Access="None" LegacyPatchAlways parameter' : "a hidden LegacyPatchAlways parameter");
     if (option === "Background") return "template";
-    if (option === undefined) return major !== undefined && major >= 5 ? "default" : major === 4 ? "template" : refuse("a parameter the configuration does not show");
+    if (option === undefined) {
+      if (major !== undefined && major >= 5) return p.accessNone ? refuse('a hidden Access="None" parameter') : "default";
+      if (major === 4) return p.accessNone ? refuse('a hidden Access="None" parameter') : "template";
+    }
     return refuse("a parameter the configuration does not show");
   }
   return refuse("a parameter the configuration does not show");
@@ -577,7 +605,9 @@ function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: str
   for (const ref of refs) {
     const p = app.params.get(ref.paramId.replace(INSTANCE, ""));
     if (!p || shown.has(ref.paramId)) continue;
-    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), patchAlways: !!p.patchAlways });
+    const r = app.refs.get(ref.id.replace(INSTANCE, ""));
+    const accessNone = isAccessNone(p, r);
+    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), patchAlways: !!p.patchAlways, accessNone });
     const was = out.get(ref.paramId);
     if (was === undefined || typeof was !== "string") { if (was === undefined) out.set(ref.paramId, rule); continue; }
     if (was !== rule) out.set(ref.paramId, typeof rule === "string" ? { refuse: `its ParameterRefs are hidden in ways ETS writes differently (${was}, ${rule})` } : rule);
@@ -590,12 +620,25 @@ function withValue(img: Buffer, param: { offset?: number; bitOffset?: number }, 
   const trial = Buffer.from(img);
   try { return encode(trial, param.offset, param.bitOffset ?? 0, type, value) ? trial : null; } catch (e) { if (e instanceof ProductError) return null; throw e; }
 }
-// Whether any of the parameter's bits is set in `mask`.
+// Whether any/all of the parameter's bits are set in `mask`.
+function bitMask(len: number, param: { offset?: number; bitOffset?: number }, sizeInBit: number): number[] {
+  const mine = new Array<number>(len).fill(0);
+  if (param.offset !== undefined) markOwned(mine, [], param.offset, param.bitOffset ?? 0, sizeInBit, len, false);
+  return mine;
+}
 function holdsBits(mask: number[], param: { offset?: number; bitOffset?: number }, sizeInBit: number): boolean {
   if (param.offset === undefined) return false;
-  const mine = new Array<number>(mask.length).fill(0);
-  markOwned(mine, [], param.offset, param.bitOffset ?? 0, sizeInBit, mask.length, false);
-  return mine.some((m, i) => (m & mask[i]) !== 0);
+  return bitMask(mask.length, param, sizeInBit).some((m, i) => (m & mask[i]) !== 0);
+}
+function bitOverlap(mask: number[], param: { offset?: number; bitOffset?: number }, sizeInBit: number): { kind: "none" | "partial" | "full"; mine: number[] } {
+  const mine = bitMask(mask.length, param, sizeInBit);
+  let any = false, all = true;
+  for (let i = 0; i < mask.length; i++) {
+    if (!mine[i]) continue;
+    if ((mine[i] & mask[i]) !== 0) any = true;
+    if ((mine[i] & mask[i]) !== mine[i]) all = false;
+  }
+  return { kind: !any ? "none" : all ? "full" : "partial", mine };
 }
 const hiddenRefusal = (refId: string, at: string, reason: string) =>
   new ProductError("PARAM_HIDDEN_UNSUPPORTED", `parameter ${refId} at ${at} is not shown in this configuration, its default differs from the segment's template there, and ${reason}; refusing rather than guessing which of the two ETS writes`);
@@ -605,8 +648,9 @@ const hiddenRefusal = (refId: string, at: string, reason: string) =>
 // offset 39). Written, never asserted.
 // `constant`, `constants`: the owned bits of constant parameters and whose they are, as DeviceSegmentTarget.
 // `defaulted`: inactive parameters written at their default although the values hold another value for them.
-// `refused`: ParameterRefs skipped in read-back mode (`textRefusals: "skip"`), as DeviceSegmentTarget.
-export interface RelativeSegmentTarget { lsm: number; size: number; bytes: Buffer; owned: number[]; verify: number[]; markers: number[]; constant: number[]; constants: ConstantPlacement[]; defaulted: Set<string>; refused: Set<string>; }
+// `refused`: ParameterRefs skipped in read-back mode (`textRefusals: "skip"`) because the codec refused them.
+// `hiddenRefused`: ParameterRefs skipped in read-back mode because their hidden-parameter rule refused.
+export interface RelativeSegmentTarget { lsm: number; size: number; bytes: Buffer; owned: number[]; verify: number[]; markers: number[]; constant: number[]; constants: ConstantPlacement[]; defaulted: Set<string>; refused: Set<string>; hiddenRefused: Set<string> }
 
 // The parameter segment a filled System B full download (LdCtrlRelSegment Mode 1) leaves on the device:
 // on a segment without <Data>, unowned bytes stay at the allocation's `fillByte` (and fillAllocatedRuns
@@ -667,8 +711,12 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const hiddenRules = hiddenRulesOf(app, model.refs.values(), built.rejectedRefs, shown);
   // The hidden parameters whose bytes no ETS download shows: refused after the loop where their default would change a
   // byte no written parameter holds.
-  const unshown: { refId: string; param: Param; type: ParamType | undefined; value?: string; reason: string }[] = [];
+  const unshown: { refId: string; param: Param; type: ParamType | undefined; value?: string; reason: string; accessNone: boolean }[] = [];
+  const activeBits = new Array<number>(seg.size).fill(0); // bits owned by active parameters (never clobbered by hidden defaults)
   const hiddenDefaults = new Array<number>(seg.size).fill(0); // the bits hidden parameters' defaults wrote
+  // Parameters with at least one non-Access="None" ParameterRef (used to distinguish all-Access="None" idle unions).
+  const hasUserFacingRef = new Set<string>();
+  for (const r of app.refs.values()) if (r.access !== "None") hasUserFacingRef.add(r.paramId);
   // The unions with at least one active member (only those write an active member, not the default).
   const activeUnions = new Set<string>();
   for (const refId of active.keys()) {
@@ -710,8 +758,85 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const constants = constantsAlone(app, [...model.params.values()].filter((p) => !p.codeSegment || model.segments.find((s) => s.id === p.codeSegment)?.lsm === lsm), model.types, seg.size);
   const defaulted = new Set<string>();
   const refused = new Set<string>();
+  const hiddenRefused = new Set<string>();
   const unionWrites: UnionWrites = new Map(), treeOrder = treeOrderOf(app, active);
   const contested = opts.textRefusals === "skip" ? new Array<number>(seg.size).fill(0) : null;
+
+  type PendingWrite = { refId: string; paramId: string; param: Param; cfgParam: ReturnType<typeof app.params.get>; value: string };
+  const pendingHidden: PendingWrite[] = [];
+  const pendingIdleUnion: PendingWrite[] = [];
+  const family = maskInfo(app.mask).family;
+  const declared = `DownloadInvisibleParameters ${app.downloadInvisibleParameters === undefined ? "not declared" : `"${app.downloadInvisibleParameters}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
+
+  const writeParam = (
+    refId: string,
+    paramId: string,
+    param: Param,
+    cfgParam: ReturnType<typeof app.params.get>,
+    v: string,
+    kind: "active" | "hidden" | "idleUnion",
+  ) => {
+    if (param.offset === undefined) return;
+    const type = model.types.get(param.typeId);
+    const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
+    if (!type || (!sized && type.base !== "Time")) return;
+    // Active parameters always win over inactive hidden/idle-union defaults on overlapping bits, regardless of ref order.
+    // A full bit overlap is skipped cleanly; a partial overlap refuses whenever uncovered bits would differ from the template.
+    if (kind !== "active" && sized) {
+      const ov = bitOverlap(activeBits, param, type.sizeInBit);
+      if (ov.kind === "full") return;
+      if (ov.kind === "partial") {
+        const trial = withValue(img, param, type, v);
+        const tpl = opts.fullFill !== undefined ? fullDownloadParamImage(app, { lsm, bytes: img, owned }, opts.fullFill) : img;
+        const differs = !trial || ov.mine.some((m, i) => {
+          const free = m & ~activeBits[i];
+          return free !== 0 && ((trial[i] ^ tpl[i]) & free) !== 0;
+        });
+        if (differs) {
+          if (opts.textRefusals === "skip") {
+            hiddenRefused.add(refId);
+            return;
+          }
+          throw hiddenRefusal(refId, `offset ${param.offset} of the parameter segment (LSM ${lsm})`, "it partially overlaps an active parameter on the same byte, and no ETS download shows whether ETS writes its uncovered bits at its default");
+        }
+        return;
+      }
+    }
+    // Two hidden parameters' defaults on the same bits that disagree: which one ETS writes is not shown.
+    if (kind === "hidden" && sized && holdsBits(hiddenDefaults, param, type.sizeInBit) && !withValue(img, param, type, v)?.equals(img)) {
+      if (opts.textRefusals === "skip") {
+        hiddenRefused.add(refId);
+        return;
+      }
+      throw hiddenRefusal(refId, `offset ${param.offset} of the parameter segment (LSM ${lsm})`, "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes");
+    }
+    let wrote: boolean;
+    const span = sized ? byteWidth(type.sizeInBit, param.bitOffset) : 0;
+    const before = Number.isInteger(param.offset) && param.offset >= 0
+      ? Buffer.from(img.subarray(param.offset, param.offset + span))
+      : Buffer.alloc(0);
+    try {
+      wrote = encode(img, param.offset, param.bitOffset, type, v);
+    } catch (e) {
+      if (opts.textRefusals === "skip" && (isTextRefusal(e) || ((type.base === "Color" || type.base === "Time") && e instanceof ProductError))) {
+        refused.add(refId);
+        return;
+      }
+      throw e;
+    }
+    if (!wrote) return;
+    if (kind === "active") markOwned(activeBits, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
+    if (kind === "hidden") markOwned(hiddenDefaults, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
+    noteUnionWrite(unionWrites, treeOrder, contested, app, refId, paramId, before, img, param.offset, param.bitOffset ?? 0, type.sizeInBit, `the parameter segment (LSM ${lsm})`);
+    if (kind === "hidden" && calculated.has(refId) && calculated.get(refId) !== v) defaulted.add(refId);
+    const verifiable = cfgParam?.access !== "None"; // Parameter/@Access="None" stays owned but unverified
+    markOwned(owned, verify, param.offset, param.bitOffset, type.sizeInBit, seg.size, verifiable);
+    if (kind === "active" && !verifiable && cfgParam?.patchAlways) markOwned(markers, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
+    if (constants.has(param.id) && constantParams(app).get(param.id) === v) {
+      markOwned(constant, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
+      placements.push({ paramRefId: refId, paramId: param.id, offset: param.offset, bitOffset: param.bitOffset ?? 0, sizeInBit: type.sizeInBit });
+    }
+  };
 
   for (const ref of model.refs.values()) {
     const param = model.params.get(ref.paramId);
@@ -726,89 +851,91 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     if (wType && wType.base !== "BinaryValue" && wType.base !== "Text" && wType.base !== "Time" && Number.isFinite(wType.sizeInBit) && byteWidth(wType.sizeInBit, param.bitOffset) > MAX_INT_BYTES) continue;
     // Value source / ownership, in priority order:
     //  - union member / module-instance param: own only when ACTIVE (overlap-safe).
-    //  - any active param: own, use its resolved value.
-    //  - inactive plain param that is user-facing (Access != None): as hiddenParameterRule says. Where ETS
-    //    writes its default, own it at its parameter default, not at a value the project still stores for
-    //    it: the MDT IP Interface/Router's full download writes the defaults of inactive parameters the
-    //    project holds other values for (private corpus captures/mdt-router-ets6log-fulldownload.txt,
-    //    RelMemory(4) +122, +124, +231, +2692). Where ETS keeps the template: NOT owned.
-    //  - inactive Access="None" param: NOT owned; the device byte stays.
+    //  - any active param: own immediately in pass 1, use its resolved value.
+    //  - inactive plain param (user-facing or Access="None"): deferred to pass 2 (after active bits
+    //    are fixed) as hiddenParameterRule says. Where ETS writes its default, own it at its parameter
+    //    default, not at a value the project still stores for it: the MDT IP Interface/Router's full
+    //    download writes the defaults of inactive parameters the project holds other values for
+    //    (private corpus captures/mdt-router-ets6log-fulldownload.txt, RelMemory(4) +122, +124, +231,
+    //    +2692). Where ETS keeps the template: NOT owned. Parameter/@Access="None" defaults stay owned
+    //    and written but excluded from `verify` (device-internal).
     const gated = ref.id.includes("_MI-") || cfgParam?.union === true;
-    let v: string | undefined;
-    let hiddenDefault = false;
-    if (gated || active.has(ref.id)) v = active.get(ref.id);
-    //    A LegacyPatchAlways one a calculation computed: the computed value, as ETS's download of bussard's synthetic
-    //    `syn-param-calculation` writes it into its hidden output.
-    else if (cfgParam?.access !== "None" && !inModuleRegion(param.offset) && !shown.has(ref.paramId)) {
-      const value = cfgParam?.patchAlways && calc.computed.has(ref.id) ? calculated.get(ref.id) : param.value;
+    if (active.has(ref.id)) {
+      const v = active.get(ref.id);
+      if (v !== undefined) writeParam(ref.id, ref.paramId, param, cfgParam, v, "active");
+      continue;
+    }
+    if (!gated && cfgParam && !inModuleRegion(param.offset) && !shown.has(ref.paramId)) {
+      // A LegacyPatchAlways one a calculation computed: the computed value, as ETS's download of bussard's synthetic
+      // `syn-param-calculation` writes it into its hidden output.
+      const value = cfgParam.patchAlways && calc.computed.has(ref.id) ? calculated.get(ref.id) : param.value;
       const rule = hiddenRules.get(ref.paramId)!;
-      if (rule === "default") { v = value; hiddenDefault = true; }
-      else if (rule !== "template") unshown.push({ refId: ref.id, param, type: model.types.get(param.typeId), value, reason: rule.refuse });
-    }
-    //  - a union with NO active member: ETS writes its DefaultUnionParameter member (GVS AMMA
-    //    capture: every disabled channel's unions, byte for byte), under the same
-    //    Access="None" rule as an inactive plain parameter. Module-instance unions are not
-    //    covered by a capture and stay unowned.
-    if (v === undefined && opts.ownIdleUnionDefaults && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !ref.id.includes("_MI-")
-      && !activeUnions.has(cfgParam.unionId) && cfgParam.access !== "None" && app.refs.get(ref.id)?.access !== "None"
-      && !inModuleRegion(param.offset)) {
-      v = calculated.get(ref.id) ?? app.refs.get(ref.id)?.value ?? param.value;
-    }
-    if (v === undefined) continue;
-    const type = model.types.get(param.typeId);
-    const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
-    if (!type || (!sized && type.base !== "Time")) continue;
-    // Two hidden parameters' defaults on the same bits that disagree: which one ETS writes is not shown.
-    if (hiddenDefault && sized && holdsBits(hiddenDefaults, param, type.sizeInBit) && opts.textRefusals !== "skip" && !withValue(img, param, type, v)?.equals(img)) {
-      throw hiddenRefusal(ref.id, `offset ${param.offset} of the parameter segment (LSM ${lsm})`, "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes");
-    }
-    let wrote: boolean;
-    const span = sized ? byteWidth(type.sizeInBit, param.bitOffset) : 0;
-    const before = Number.isInteger(param.offset) && param.offset >= 0
-      ? Buffer.from(img.subarray(param.offset, param.offset + span))
-      : Buffer.alloc(0);
-    try {
-      wrote = encode(img, param.offset, param.bitOffset, type, v);
-    } catch (e) {
-      if (opts.textRefusals === "skip" && (isTextRefusal(e) || ((type.base === "Color" || type.base === "Time") && e instanceof ProductError))) {
-        refused.add(ref.id);
-        continue;
+      if (rule === "default") {
+        if (value !== undefined) pendingHidden.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
+      } else if (rule !== "template") {
+        unshown.push({ refId: ref.id, param, type: model.types.get(param.typeId), value, reason: rule.refuse, accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)) });
       }
-      throw e;
+      continue;
     }
-    if (!wrote) continue;
-    if (hiddenDefault) markOwned(hiddenDefaults, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-    noteUnionWrite(unionWrites, treeOrder, contested, app, ref.id, ref.paramId, before, img, param.offset, param.bitOffset ?? 0, type.sizeInBit, `the parameter segment (LSM ${lsm})`);
-    if (!gated && !active.has(ref.id) && calculated.has(ref.id) && calculated.get(ref.id) !== v) defaulted.add(ref.id);
-    const verifiable = cfgParam?.access !== "None"; // device-internal markers stay owned but unverified
-    markOwned(owned, verify, param.offset, param.bitOffset, type.sizeInBit, seg.size, verifiable);
-    if (!verifiable && cfgParam?.patchAlways) markOwned(markers, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-    if (constants.has(param.id) && constantParams(app).get(param.id) === v) {
-      markOwned(constant, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-      placements.push({ paramRefId: ref.id, paramId: param.id, offset: param.offset, bitOffset: param.bitOffset ?? 0, sizeInBit: type.sizeInBit });
+    //  - a union with NO active member: ETS writes its user-facing DefaultUnionParameter member
+    //    (GVS AMMA capture: every disabled channel's unions, byte for byte; M-0085_A-0033-22-81DC
+    //    UP-124 where a user-facing ref sits alongside an Access="None" ref). An all-Access="None"
+    //    or Parameter/@Access="None" DefaultUnionParameter keeps the template where captures show it
+    //    (System B "None": M-0001_A-20DE/20DF, M-0004_A-7072, M-00A0_A-20DE/20DF) and refuses
+    //    otherwise where default and template differ. Module-instance unions stay unowned.
+    if (opts.ownIdleUnionDefaults && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !ref.id.includes("_MI-")
+      && !activeUnions.has(cfgParam.unionId) && !inModuleRegion(param.offset)) {
+      const value = calculated.get(ref.id) ?? app.refs.get(ref.id)?.value ?? param.value;
+      const unionAccessNone = cfgParam.access === "None" || !hasUserFacingRef.has(ref.paramId);
+      if (unionAccessNone) {
+        if (!(family === "system-b" && app.downloadInvisibleParameters === "None")) {
+          unshown.push({
+            refId: ref.id,
+            param,
+            type: model.types.get(param.typeId),
+            value,
+            reason: `no ETS download shows whether ETS writes a hidden Access="None" union default on ${family} with ${declared}`,
+            accessNone: true,
+          });
+        }
+      } else if (app.refs.get(ref.id)?.access !== "None" && value !== undefined) {
+        pendingIdleUnion.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
+      }
     }
   }
+  for (const h of pendingHidden) writeParam(h.refId, h.paramId, h.param, h.cfgParam, h.value, "hidden");
+  for (const u of pendingIdleUnion) writeParam(u.refId, u.paramId, u.param, u.cfgParam, u.value, "idleUnion");
   // In a filled System B full download (`opts.fullFill` set), unowned bytes of a dataless segment stay at the
   // allocation fill rather than 0x00, so an unknown hidden parameter rule compares against that filled template
   // (while partially-owned bytes still keep zero in their unowned bits, matching ETS's RelMemory(4)). Partial
   // downloads, parameter flashes and structural flashes leave `opts.fullFill` unset and compare against `img`.
-  if (unshown.length && opts.textRefusals !== "skip") {
+  if (unshown.length) {
     const template = opts.fullFill !== undefined ? fullDownloadParamImage(app, { lsm, bytes: img, owned }, opts.fullFill) : img;
-    for (const u of unshown) {
+    // Check user-facing hidden parameters before Access="None" ones so refusal messages stay on user-facing refs first.
+    const ordered = [...unshown.filter((u) => !u.accessNone), ...unshown.filter((u) => u.accessNone)];
+    for (const u of ordered) {
       if (!u.type) continue;
       const finite = Number.isFinite(u.type.sizeInBit);
       if (!finite && u.type.base !== "Time") continue;
-      if (finite && holdsBits(owned, u.param, u.type.sizeInBit)) continue;
+      const ov = finite ? bitOverlap(owned, u.param, u.type.sizeInBit) : null;
+      if (ov?.kind === "full") continue;
       const written = withValue(img, u.param, u.type, u.value);
       const at = u.param.offset;
       const span = finite ? byteWidth(u.type.sizeInBit, u.param.bitOffset) : 0;
-      if (!written || at === undefined || !written.subarray(at, at + span).equals(template.subarray(at, at + span))) {
+      const differs = !written || at === undefined || (ov?.kind === "partial"
+        ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
+        : !written.subarray(at, at + span).equals(template.subarray(at, at + span)));
+      if (differs) {
+        if (opts.textRefusals === "skip") {
+          hiddenRefused.add(u.refId);
+          continue;
+        }
         throw hiddenRefusal(u.refId, `offset ${u.param.offset} of the parameter segment (LSM ${lsm})`, u.reason);
       }
     }
   }
   if (contested) for (const [i, c] of contested.entries()) { owned[i] &= ~c; verify[i] &= ~c; markers[i] &= ~c; constant[i] &= ~c; }
-  return { target: { lsm, size: seg.size, bytes: img, owned, verify, markers, constant, constants: placements, defaulted, refused }, taken };
+  return { target: { lsm, size: seg.size, bytes: img, owned, verify, markers, constant, constants: placements, defaulted, refused, hiddenRefused }, taken };
 }
 
 // Merge a surgical relative target onto the live segment for a System B download: write

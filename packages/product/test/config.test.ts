@@ -1046,10 +1046,13 @@ describe("unplaced memory-backed and editable memoryless parameters in <choose>"
     // The skipped choose on unplaced P-M1 does not mark its untaken <when test="2"> branch (P-SUB) as rejected.
     expect(v.rejectedRefs.has("M-TEST_A-45_P-SUB_R-1")).toBe(false);
     // Parameter memory still writes P-M1's default 1 at offset 1, P-SUB's default 7 at offset 3,
-    // P-REFNONE's default 1 at offset 4 (MinEtsVersion 5.0); P-REFRW (Parameter Access=None) stays unowned.
+    // P-REFNONE's default 1 at offset 4, and P-REFRW's default 1 at offset 5 (MinEtsVersion 5.0
+    // without DownloadInvisibleParameters writes inactive plain defaults including Access="None";
+    // Parameter Access="None" stays excluded from verify).
     const target = buildRelativeSegmentTarget(unplacedApp, new Map(), 4, { ownIdleUnionDefaults: true })!;
-    expect(target.bytes.toString("hex")).toBe("000100070100");
-    expect(target.owned).toEqual([0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    expect(target.bytes.toString("hex")).toBe("000100070101");
+    expect(target.owned).toEqual([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    expect(target.verify[5]).toBe(0);
   });
 
   test("once placed, memory-backed and editable memoryless parameters match their own ref's tests and reject untaken branches without activating unplaced sibling refs", () => {
@@ -1218,7 +1221,9 @@ describe("unplaced ParameterRef with placed sibling in <choose> (20DF / 20DE pat
   // unwritten. M-0001_A-20DE / M-00A0_A-20DE pattern: plain memoryless P-ML has ReadWrite R-108
   // (unplaced when P-SW=1) and Access="Read" sibling R-107 (placed when P-SW=1); ETS skips
   // <choose ParamRefId="..._P-ML_R-108"><when test="0">, leaving its gated memory-backed parameter
-  // unowned (LoadedImage mask 0x00).
+  // unowned (LoadedImage mask 0x00). P-G1 and P-G2 are wrapped in single-member <Union>s to stand
+  // in for the module-instance gating in the real 20DF/20DE apps (plain Access="None" parameters
+  // without a union would otherwise take their default under MinEtsVersion="5.0" with no option).
   const xml = `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/23"><ManufacturerData><Manufacturer RefId="M-TEST"><ApplicationPrograms>
 <ApplicationProgram Id="M-TEST_A-46" ApplicationNumber="46" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" Name="PerRefSibling" DefaultLanguage="en-US">
@@ -1233,8 +1238,12 @@ describe("unplaced ParameterRef with placed sibling in <choose> (20DF / 20DE pat
         <Parameter Id="M-TEST_A-46_UP-84" Name="UnionFlag" ParameterType="M-TEST_A-46_PT-N" Text="UnionFlag" Value="0" Offset="0" BitOffset="0" />
       </Union>
       <Parameter Id="M-TEST_A-46_P-ML" Name="MemlessFlag" ParameterType="M-TEST_A-46_PT-N" Text="MemlessFlag" Value="0" />
-      <Parameter Id="M-TEST_A-46_P-G1" Name="GatedByUnion" ParameterType="M-TEST_A-46_PT-N" Text="GatedByUnion" Value="1" Access="None"><Memory CodeSegment="M-TEST_A-46_RS-4" Offset="2" BitOffset="0" /></Parameter>
-      <Parameter Id="M-TEST_A-46_P-G2" Name="GatedByMemless" ParameterType="M-TEST_A-46_PT-N" Text="GatedByMemless" Value="2" Access="None"><Memory CodeSegment="M-TEST_A-46_RS-4" Offset="3" BitOffset="0" /></Parameter>
+      <Union SizeInBit="8"><Memory CodeSegment="M-TEST_A-46_RS-4" Offset="2" BitOffset="0" />
+        <Parameter Id="M-TEST_A-46_P-G1" Name="GatedByUnion" ParameterType="M-TEST_A-46_PT-N" Text="GatedByUnion" Value="1" Access="None" Offset="0" BitOffset="0" />
+      </Union>
+      <Union SizeInBit="8"><Memory CodeSegment="M-TEST_A-46_RS-4" Offset="3" BitOffset="0" />
+        <Parameter Id="M-TEST_A-46_P-G2" Name="GatedByMemless" ParameterType="M-TEST_A-46_PT-N" Text="GatedByMemless" Value="2" Access="None" Offset="0" BitOffset="0" />
+      </Union>
     </Parameters>
     <ParameterRefs>
       <ParameterRef Id="M-TEST_A-46_P-SW_R-1" RefId="M-TEST_A-46_P-SW" />

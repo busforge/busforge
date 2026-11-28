@@ -1647,6 +1647,7 @@ export class SystemBProfile extends DeviceProfile {
         dropUnownedText(model, deviceVals, (p) => (!p.codeSegment || model.segments.find((s) => s.id === p.codeSegment)?.lsm === LSM ? target.owned : undefined));
         for (const refId of target.refused) deviceVals.delete(refId);
         const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
+        for (const refId of target.hiddenRefused) if (!device?.deviceActive.has(refId)) deviceVals.delete(refId);
         foldDeviceValues(paramBase, deviceVals, decodeParameterImage(model, LSM, target.bytes), ctx.liveParams, model, device, target.defaulted);
         deviceConfig = device?.deviceConfig;
       }
@@ -2145,6 +2146,9 @@ export class System7Profile extends DeviceProfile {
         for (const refId of t.refused) deviceVals.delete(refId);
       }
       const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
+      for (const t of absoluteTargets) {
+        for (const refId of t.hiddenRefused) if (!device?.deviceActive.has(refId)) deviceVals.delete(refId);
+      }
       foldDeviceValues(paramBase, deviceVals, projectVals, ctx.liveParams, absModel, device);
       const links = decodeGroupTablesMv0705(gt.addr, gt.assoc);
       const linked = new Set(links.map((l) => l.comObjNum));
@@ -2657,6 +2661,7 @@ export class System1Profile extends DeviceProfile {
         for (const refId of target.refused) deviceVals.delete(refId);
       }
       const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
+      if (target) for (const refId of target.hiddenRefused) if (!device?.deviceActive.has(refId)) deviceVals.delete(refId);
       foldDeviceValues(paramBase, deviceVals, projectVals, ctx.liveParams, model, device);
       const links = decodeEmptyBcu1Tables(eeprom);
       return { mask, paramsRead: true, linksRead: links !== null, paramBase, links: links ?? [], deviceConfig: device?.deviceConfig };

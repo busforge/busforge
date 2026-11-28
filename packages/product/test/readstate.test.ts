@@ -642,3 +642,122 @@ test("System B and System 7 readState: a refused packed TypeTime parameter is ne
   });
   expect(rb7Hidden.hiddenDiffer).toBeUndefined();
 });
+
+test("System B readState: an inactive Access=\"None\" default under MinEtsVersion 5.0 matches ETS on read-back without spurious drift", async () => {
+  const A = "M-0005_A-0012-01-0001";
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="12" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="HiddenAccessNoneRB">
+<Static>
+<Code><RelativeSegment Id="${A}_RS-4-0" Name="P" LoadStateMachine="4" Size="4"><Data>AAEBAA==</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType></ParameterTypes>
+<Parameters>
+  <Parameter Id="${A}_P-1" ParameterType="${A}_PT-8" Text="Mode" Value="0"><Memory CodeSegment="${A}_RS-4-0" Offset="0" BitOffset="0"/></Parameter>
+  <Parameter Id="${A}_P-2" ParameterType="${A}_PT-8" Access="None" Text="InternalNonZero" Value="100"><Memory CodeSegment="${A}_RS-4-0" Offset="1" BitOffset="0"/></Parameter>
+  <Parameter Id="${A}_P-3" ParameterType="${A}_PT-8" Access="None" Text="InternalZero" Value="0"><Memory CodeSegment="${A}_RS-4-0" Offset="2" BitOffset="0"/></Parameter>
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${A}_P-1_R" RefId="${A}_P-1"/>
+  <ParameterRef Id="${A}_P-2_R" RefId="${A}_P-2"/>
+  <ParameterRef Id="${A}_P-3_R" RefId="${A}_P-3"/>
+</ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B">
+  <ParameterRefRef RefId="${A}_P-1_R"/>
+  <choose ParamRefId="${A}_P-1_R"><when test="1"><ParameterRefRef RefId="${A}_P-2_R"/><ParameterRefRef RefId="${A}_P-3_R"/></when></choose>
+</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  const cfg = parseAppConfig(xml);
+  const target = buildRelativeSegmentTarget(cfg, new Map(), APP_PROGRAM)!;
+  expect([...target.bytes]).toEqual([0x00, 0x64, 0x00, 0x00]);
+  expect(target.owned).toEqual([0xff, 0xff, 0xff, 0x00]);
+  expect(target.verify).toEqual([0xff, 0x00, 0x00, 0x00]);
+  // Device holds ETS's downloaded image ([0x00, 0x64, 0x00, 0x00]): read-back without configFor reports zero drift.
+  const dev = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(dev, 0x4000, Buffer.from([0x00, 0x64, 0x00, 0x00]));
+  for (const obj of [1, 2, 3]) { dev.mem.set(0x5000 + obj * 0x10, 0); dev.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const rb = await classify(cfg).readState(asDev(dev), cfg.mask, { liveParams: new Map(), baseParams: new Map(), moduleInstances: [] });
+  expect(rb.paramBase).toEqual(new Map());
+
+  // Refused unproven Access="None" defaults (MinEtsVersion 4.0 on System B and System 7): when the device holds
+  // the default (0x64) instead of template (0x00), read-back skips the refused ref rather than reporting spurious
+  // paramBase drift or hiddenDiffer.
+  const cfgB4 = parseAppConfig(xml.replace('MinEtsVersion="5.0"', 'MinEtsVersion="4.0"').replace("AAEBAA==", "AAAAAA=="));
+  const devB4 = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(devB4, 0x4000, Buffer.from([0x00, 0x64, 0x00, 0x00]));
+  for (const obj of [1, 2, 3]) { devB4.mem.set(0x5000 + obj * 0x10, 0); devB4.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const rbB4 = await classify(cfgB4).readState(asDev(devB4), cfgB4.mask, { liveParams: new Map(), baseParams: new Map(), moduleInstances: [] });
+  expect(rbB4.paramBase).toEqual(new Map());
+
+  const cfg7 = parseAppConfig(xml
+    .replace('MaskVersion="MV-07B0"', 'MaskVersion="MV-0705"')
+    .replace('MinEtsVersion="5.0"', 'MinEtsVersion="4.0"')
+    .replaceAll("_RS-4-0", "_AS-1")
+    .replace(`<RelativeSegment Id="${A}_AS-1" Name="P" LoadStateMachine="4" Size="4"><Data>AAEBAA==</Data></RelativeSegment>`, `<AbsoluteSegment Id="${A}_AS-1" Address="16384" Size="4"><Data>AAAAAA==</Data></AbsoluteSegment>`));
+  const dev7 = new MockReadDevice({ 1: 0x5010, 2: 0x5020 });
+  seedBytes(dev7, 16384, Buffer.from([0x00, 0x64, 0x00, 0x00]));
+  for (const obj of [1, 2]) { dev7.mem.set(0x5000 + obj * 0x10, 0); }
+  const rb7 = await classify(cfg7).readState(asDev(dev7), cfg7.mask, { liveParams: new Map(), baseParams: new Map(), moduleInstances: [] });
+  expect(rb7.paramBase).toEqual(new Map());
+  expect(rb7.hiddenDiffer).toEqual([]);
+
+  // When a parameter is hidden-refused in the project (mode=0) but ACTIVE on the device (mode=1, value=42),
+  // read-back with configFor MUST preserve its device value: Access="None" stays in deviceConfig, and a
+  // user-facing hidden-refused parameter stays in both paramBase and deviceConfig (never dropped).
+  const P1 = `${A}_P-1_R`, P2 = `${A}_P-2_R`;
+  const configForOf = (c: ReturnType<typeof parseAppConfig>) => (values: Map<string, string>) => {
+    const view = buildDeviceConfig(c, values, undefined, []);
+    const shown = new Set<string>();
+    for (const b of view.blocks) for (const it of b.items) if (it.kind === "param") shown.add(it.param.refId);
+    return { shown, active: new Set(view.imageValues.keys()), values: view.imageValues };
+  };
+  const devB4Active = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(devB4Active, 0x4000, Buffer.from([0x01, 42, 0x00, 0x00]));
+  for (const obj of [1, 2, 3]) { devB4Active.mem.set(0x5000 + obj * 0x10, 0); devB4Active.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const rbB4Active = await classify(cfgB4).readState(asDev(devB4Active), cfgB4.mask, {
+    liveParams: new Map(), baseParams: new Map(), moduleInstances: [], configFor: configForOf(cfgB4),
+  });
+  expect(rbB4Active.paramBase.get(P1)).toBe("1");
+  expect(rbB4Active.deviceConfig?.get(P2)).toBe("42");
+
+  const dev7Active = new MockReadDevice({ 1: 0x5010, 2: 0x5020 });
+  seedBytes(dev7Active, 16384, Buffer.from([0x01, 42, 0x00, 0x00]));
+  for (const obj of [1, 2]) { dev7Active.mem.set(0x5000 + obj * 0x10, 0); }
+  const rb7Active = await classify(cfg7).readState(asDev(dev7Active), cfg7.mask, {
+    liveParams: new Map(), baseParams: new Map(), moduleInstances: [], configFor: configForOf(cfg7),
+  });
+  expect(rb7Active.paramBase.get(P1)).toBe("1");
+  expect(rb7Active.deviceConfig?.get(P2)).toBe("42");
+
+  // Same check for a user-facing parameter hidden-refused in the project (System B Background / System 7 MinEts 3.0f)
+  // that is visible and active on the device (mode=1, value=42): preserved in BOTH paramBase and deviceConfig.
+  const cfgBUser = parseAppConfig(xml
+    .replace('Access="None" Text="InternalNonZero"', 'Text="VisibleNonZero"')
+    .replace("</Static>", '<Options DownloadInvisibleParameters="Background"/></Static>')
+    .replace("AAEBAA==", "AAAAAA=="));
+  const devBUser = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(devBUser, 0x4000, Buffer.from([0x01, 42, 0x00, 0x00]));
+  for (const obj of [1, 2, 3]) { devBUser.mem.set(0x5000 + obj * 0x10, 0); devBUser.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const rbBUser = await classify(cfgBUser).readState(asDev(devBUser), cfgBUser.mask, {
+    liveParams: new Map(), baseParams: new Map(), moduleInstances: [], configFor: configForOf(cfgBUser),
+  });
+  expect(rbBUser.paramBase.get(P1)).toBe("1");
+  expect(rbBUser.paramBase.get(P2)).toBe("42");
+  expect(rbBUser.deviceConfig?.get(P2)).toBe("42");
+
+  const cfg7User = parseAppConfig(xml
+    .replace('MaskVersion="MV-07B0"', 'MaskVersion="MV-0705"')
+    .replace('MinEtsVersion="5.0"', 'MinEtsVersion="3.0f"')
+    .replace('Access="None" Text="InternalNonZero"', 'Text="VisibleNonZero"')
+    .replaceAll("_RS-4-0", "_AS-1")
+    .replace(`<RelativeSegment Id="${A}_AS-1" Name="P" LoadStateMachine="4" Size="4"><Data>AAEBAA==</Data></RelativeSegment>`, `<AbsoluteSegment Id="${A}_AS-1" Address="16384" Size="4"><Data>AAAAAA==</Data></AbsoluteSegment>`));
+  const dev7User = new MockReadDevice({ 1: 0x5010, 2: 0x5020 });
+  seedBytes(dev7User, 16384, Buffer.from([0x01, 42, 0x00, 0x00]));
+  for (const obj of [1, 2]) { dev7User.mem.set(0x5000 + obj * 0x10, 0); }
+  const rb7User = await classify(cfg7User).readState(asDev(dev7User), cfg7User.mask, {
+    liveParams: new Map(), baseParams: new Map(), moduleInstances: [], configFor: configForOf(cfg7User),
+  });
+  expect(rb7User.paramBase.get(P1)).toBe("1");
+  expect(rb7User.paramBase.get(P2)).toBe("42");
+  expect(rb7User.deviceConfig?.get(P2)).toBe("42");
+});

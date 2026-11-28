@@ -89,11 +89,6 @@ depends on is hardware-proven.
   `PackedSecondsAndMilliseconds`, widths other than 24 bits (such as 16-bit
   `PackedMinutesSecondsAndMilliseconds`), non-zero bit offsets, and `ParameterByteOrder="LittleEndian"`
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
-- **Hidden `Access="None"` defaults under `MinEtsVersion="5.0"`.** Where an application has
-  `MinEtsVersion="5.0"` and no `DownloadInvisibleParameters`, ETS writes inactive `Access="None"`
-  parameter defaults into the image (overriding non-zero `<Data>` bytes where the default is `0` or
-  writing non-zero defaults over `0x00`), whereas Busforge currently skips inactive `Access="None"`
-  parameters.
 - **`InitialValue` forms ETS's captures do not show.** A device placed in Busforge, or given another
   product, starts a text parameter at its `Parameter`'s translated `InitialValue`; an untranslated one,
   one on a `ParameterRef`, beside a ref's own `Value`, on another type or in a module definition refuses the

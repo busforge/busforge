@@ -28,8 +28,6 @@ const TIMEOUT = 300_000;
 // so KNOWN_DEVIATIONS itself stays un-sorted and the canonical-order check still catches mis-ordered entries.
 const named = (k: string) => k.slice(k.indexOf(": ") + 2);
 const byNamed = (a: string, b: string) => (named(a) < named(b) ? -1 : named(a) > named(b) ? 1 : 0);
-const byteDeviations = (name: string, app: string, obj: number, bytes: readonly (readonly [number, string, string])[]): string[] =>
-  bytes.map(([off, bf, ets]) => `${name}: ${app} object ${obj} at ${off}: Busforge ${bf}, ETS ${ets} (1 project)`).sort(byNamed);
 const rawZeroDeviations = (name: string, app: string, obj: number, start: number, etsHex: string): string[] => {
   const out: string[] = [];
   for (let i = 0; i < etsHex.length; i += 2) {
@@ -57,16 +55,9 @@ const SIEMENS_3031_P151_HEX =
 // one that is gone.
 const KNOWN_DEVIATIONS = [
   ...rawZeroDeviations("siemens-3031-type-raw-data-unencoded", "M-0001_A-3031-22-F7F8-O000A", 4, 3123, SIEMENS_3031_P151_HEX),
-  // Inactive Access="None" parameter P-23 (Value="100" = 0x0064) skipped under MinEtsVersion="5.0" (no DownloadInvisibleParameters).
-  "arcus-002c-hidden-access-none-default: M-0076_A-002C-01-0748 object 4 at 7: Busforge 00, ETS 64 (1 project)",
   // ETS's record of the com-object table dates from a download when object 3 had no link, and was not
   // written again after the project linked it; ETS's own later download writes 0x4f for the linked object.
   "gvs-amma-object-3-record-older-than-its-link: M-0085_A-0072-30-69AA object 3 at 6: Busforge 4f, ETS 4b (1 project)",
-  // Inactive Access="None" parameters (P-1401..P-1694, Value="0") skipped under MinEtsVersion="5.0" (no DownloadInvisibleParameters).
-  ...byteDeviations("m018a-0002-hidden-access-none-default", "M-018A_A-0002-11-CB24", 4, [
-    [46, "01", "00"], [49, "10", "00"], [78, "02", "00"], [81, "28", "00"], [110, "03", "00"], [113, "30", "00"], [142, "04", "00"], [145, "30", "00"],
-    [174, "ff", "00"], [175, "ff", "00"], [177, "30", "00"], [209, "10", "00"], [241, "10", "00"], [273, "10", "00"], [305, "10", "00"], [337, "10", "00"],
-  ]),
 ];
 
 // The devices with a record that are not compared, each with why: ETS marks a part of the device as

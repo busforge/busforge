@@ -310,10 +310,19 @@ that preserves a working device and one that corrupts a channel.
   ETS-flashed power supply misses 51 bytes of its image.
 - **A `<Union>` member or a module-instance (`…_MI-…`) parameter is owned only when it is the
   ACTIVE branch.** Overlapping branches must not all be written.
-- **An inactive `Access="None"` parameter is currently not owned by Busforge.** The device byte
-  stays; ETS captures of applications with `MinEtsVersion="5.0"` and no `DownloadInvisibleParameters`
-  show ETS writing inactive `Access="None"` defaults into the image (open gap, see
-  [roadmap.md](roadmap.md)).
+- **An inactive `Access="None"` plain parameter follows [R14](load-procedures.md#the-rules-by-level)
+  where ETS captures prove it, and refuses (`PARAM_HIDDEN_UNSUPPORTED`) otherwise.** On System B
+  without `DownloadInvisibleParameters` and with `MinEtsVersion` 5 or later, ETS writes inactive
+  plain `Access="None"` parameters (without `LegacyPatchAlways`) at their default into the image
+  (overwriting non-zero `<Data>` bytes where the default is `0` or writing non-zero defaults over
+  `0x00`), so Busforge owns and writes them while keeping `Parameter/@Access="None"` excluded from
+  `verify` (device-internal; a `ParameterRef/@Access="None"` on a user-facing `<Parameter>` stays
+  verified). Under System B `DownloadInvisibleParameters="None"` (rejected branches) and System 7
+  `DownloadInvisibleParameters="Background"`, ETS keeps the segment template and Busforge leaves
+  them unowned. Unproven `Access="None"` combinations (such as System 7 without
+  `DownloadInvisibleParameters`, System B `MinEtsVersion` 4, hidden `Access="None"`
+  `LegacyPatchAlways` parameters, or idle `Access="None"` `DefaultUnionParameter` members outside
+  System B `"None"`) are refused where default and template differ.
 - **A `BinaryValue` parameter writes the bytes of the enumeration its value names**, of any
   width. The Theben MIX 2 carries one `<Union>` of `Access="None"` "Objektlink" members per module
   slot (offsets 330, 842 and 1354 of its parameter segment, 21 to 116 bytes each), one member per

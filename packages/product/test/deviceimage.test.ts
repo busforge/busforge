@@ -286,10 +286,11 @@ test("a Data-less segment: param bytes default to 0, gaps stay 0xFF, active over
   expect(img[3]).toBe(0xff);
 });
 
-// RelativeSegment (System B) surgical target ownership. The relative path writes EVERY
-// non-union default (hardware: the PSU M-0162 full-image byte-match needs them), so a
-// visible param is owned even when inactive. But an Access="None" inactive param is NOT
-// owned (the device byte stays), and a union member is owned only when active.
+// RelativeSegment (System B) surgical target ownership. Under MinEtsVersion 5.0 without
+// DownloadInvisibleParameters, ETS writes every plain non-union default (hardware: the PSU M-0162
+// full-image byte-match needs them; M-0076 P-23 and M-018A P-1401..P-1694 show inactive
+// Access="None" defaults written too), so a plain param is owned at its default even when inactive
+// (Access="None" stays excluded from verify). A union member is owned only when active.
 const relXml = `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
 <ApplicationProgram Id="M-0005_A-0001-01-0001" ApplicationNumber="1" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="Relative Owned">
@@ -332,22 +333,24 @@ test("relative target: a constant parameter's bits are constant only at its valu
   expect(constantAt4(relMarker((x) => x.replace("</ParameterBlock>", "<Unknown/></ParameterBlock>")))).toBe(0);
   // A unit differing in the marker alone is unchanged; the image still carries it.
   const target = buildRelativeSegmentTarget(relMarker(), new Map(), 4)!;
-  const { image, diffBytes } = mergeRelativeTarget(Buffer.from([7, 0, 3, 5, 0]), target);
+  const { image, diffBytes } = mergeRelativeTarget(Buffer.from([7, 9, 3, 5, 0]), target);
   expect([diffBytes, image[4]]).toEqual([0, 0xaa]);
-  expect(differingConstants(relMarker(), target.constants, Buffer.from([7, 0, 3, 5, 0]), image)).toEqual([{ paramRefId: "M-0005_A-0001-01-0001_P-4_R", label: "Marker" }]);
+  expect(differingConstants(relMarker(), target.constants, Buffer.from([7, 9, 3, 5, 0]), image)).toEqual([{ paramRefId: "M-0005_A-0001-01-0001_P-4_R", label: "Marker" }]);
   expect(differingConstants(relMarker(), target.constants, image, image)).toEqual([]);
 });
 
-test("relative target: visible owned (active+inactive), Access=None-inactive preserved, union active-only", () => {
+test("relative target: plain defaults owned under MinEtsVersion 5.0 (Access=None unverified), union active-only", () => {
   const app = parseAppConfig(relXml);
   const t = buildRelativeSegmentTarget(app, new Map(), 4)!;
   expect(t.size).toBe(5);
   // P-1 visible + active: owned, value from its active ref (7), not the 1 default.
   expect(!!t.owned[0]).toBe(true);
   expect(t.bytes[0]).toBe(7);
-  // P-2 Access=None and inactive: NOT owned -> the byte is left at the <Data> default,
-  // and the flash will preserve whatever the device computed there.
-  expect(!!t.owned[1]).toBe(false);
+  // P-2 Access=None and inactive under MinEtsVersion 5.0 without DownloadInvisibleParameters:
+  // owned at its default (9) as ETS writes it, but excluded from verify (device-internal).
+  expect(!!t.owned[1]).toBe(true);
+  expect(t.bytes[1]).toBe(9);
+  expect(!!t.verify[1]).toBe(false);
   // P-3 visible but inactive: still owned at its default (System B writes every default).
   expect(!!t.owned[2]).toBe(true);
   expect(t.bytes[2]).toBe(3);
@@ -425,7 +428,7 @@ describe("a BinaryValue parameter writes its enumeration's bytes", () => {
 // rest; diffBytes counts only the owned bytes that actually change.
 const relTarget = (owned: (boolean | number)[], bytes: number[], verify: (boolean | number)[] = owned, constant: number[] = owned.map(() => 0)): RelativeSegmentTarget => {
   const bits = (m: (boolean | number)[]) => m.map((o) => (o === true ? 0xff : o === false ? 0 : o));
-  return { lsm: 4, size: owned.length, bytes: Buffer.from(bytes), owned: bits(owned), verify: bits(verify), markers: owned.map(() => 0), constant, constants: [], defaulted: new Set(), refused: new Set() };
+  return { lsm: 4, size: owned.length, bytes: Buffer.from(bytes), owned: bits(owned), verify: bits(verify), markers: owned.map(() => 0), constant, constants: [], defaulted: new Set(), refused: new Set(), hiddenRefused: new Set() };
 };
 
 test("mergeRelativeTarget overlays owned bytes, preserves unowned, counts owned changes", () => {
@@ -703,7 +706,7 @@ corpusTest("the relative images of the full download and the parameter flash sta
   // byte (tools/etsdiff.test.ts, "MDT IP Interface/Router"); at defaults the fingerprint pins it.
   const ip = parseAppConfig(readRealFixture("M-0083_A-0137-20-7EB2.xml.gz"));
   const ipr = (own: boolean) => { const t = buildRelativeSegmentTarget(ip, new Map(), 4, { ownIdleUnionDefaults: own })!; return `${h(t.bytes)}/${h(t.owned.map(Boolean))}/${t.owned.filter(Boolean).length}`; };
-  expect([ipr(true), ipr(false)]).toEqual(["53447b1aba6bb593/681b13d79dac48c8/2349", "53447b1aba6bb593/681b13d79dac48c8/2349"]);
+  expect([ipr(true), ipr(false)]).toEqual(["53447b1aba6bb593/cc8f6f2a8e42d286/2619", "53447b1aba6bb593/cc8f6f2a8e42d286/2619"]);
   expect(Buffer.from(buildRelativeSegmentTarget(ip, new Map(), 4)!.bytes.subarray(71, 101)).toString("latin1")).toBe("MDT IP Interface mit IPRouting");
   // Parses six whole catalogues and builds each image twice: 1.8 s alone at load 25 (1.7 s of it CPU), 11 s in a full check at load 30.
 }, 60_000);
@@ -732,6 +735,8 @@ const membersXml = (bFirst: boolean, bValue: string) => relXml
 const bothMembers = (bFirst: boolean, bValue = "6") => parseAppConfig(membersXml(bFirst, bValue));
 const bothMembersAbsolute = (bFirst: boolean, bValue = "6") => parseAppConfig(membersXml(bFirst, bValue)
   .replace('MaskVersion="MV-07B0"', 'MaskVersion="MV-0705"').replaceAll("_RS-1", "_AS-1")
+  // Keep unrelated inactive Access="None" P-2 at template on System 7 (no option refuses Access="None").
+  .replace("</Static>", '<Options DownloadInvisibleParameters="Background"/></Static>')
   .replace(/<RelativeSegment (Id="[^"]+") LoadStateMachine="4" (Size="5")>(.*?)<\/RelativeSegment>/, '<AbsoluteSegment $1 Address="100" $2>$3</AbsoluteSegment>'));
 
 test("two active members of one union: the later one in both orders is written, a disagreement of the orders is refused", () => {
