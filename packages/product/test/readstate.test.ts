@@ -761,3 +761,119 @@ test("System B readState: an inactive Access=\"None\" default under MinEtsVersio
   expect(rb7User.paramBase.get(P2)).toBe("42");
   expect(rb7User.deviceConfig?.get(P2)).toBe("42");
 });
+
+test("System B readState: TypeRawData decodes symmetrically, detects drift, and skips refused project values via target.refused", async () => {
+  const A = "M-0005_A-0013-01-0001";
+  const refId = `${A}_P-1_R`;
+  // Segment <Data> holds 00 00 00 02 01 02 00 00 (2-byte payload "AQI=")
+  const dataB64 = Buffer.from([0x00, 0x00, 0x00, 0x02, 0x01, 0x02, 0x00, 0x00]).toString("base64");
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="13" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="RawDataRB">
+<Static>
+<Code><RelativeSegment Id="${A}_RS-4-0" Name="P" LoadStateMachine="4" Size="8"><Data>${dataB64}</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-r"><TypeRawData MaxSize="4"/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="${A}_P-1" ParameterType="${A}_PT-r" Text="Raw" Value="AQI="><Memory CodeSegment="${A}_RS-4-0" Offset="0" BitOffset="0"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="${refId}" RefId="${A}_P-1"/></ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="${refId}"/></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+
+  const cfg = parseAppConfig(xml);
+  const dev = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(dev, 0x4000, Buffer.from([0x00, 0x00, 0x00, 0x02, 0x01, 0x02, 0xee, 0xee]));
+  for (const obj of [1, 2, 3]) { dev.mem.set(0x5000 + obj * 0x10, 0); dev.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const all = new Set([refId]);
+
+  // 1. In sync: device holds "AQI=" matching project default (trailing bytes 0xee untouched).
+  const rbSync = await classify(cfg).readState(asDev(dev), cfg.mask, {
+    liveParams: new Map(),
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: all, active: all, values: new Map([[refId, "AQI="]]) }),
+  });
+  expect(rbSync.paramBase.has(refId)).toBe(false);
+
+  // 2. Drift: project holds "AQID", device holds "AQI=" -> paramBase records device value "AQI=".
+  const liveDiff = new Map([[refId, "AQID"]]);
+  const rbDrift = await classify(cfg).readState(asDev(dev), cfg.mask, {
+    liveParams: liveDiff,
+    baseParams: new Map([[refId, "AQID"]]),
+    moduleInstances: [],
+    configFor: () => ({ shown: all, active: all, values: liveDiff }),
+  });
+  expect(rbDrift.paramBase.get(refId)).toBe("AQI=");
+
+  // 3. Refused project value (exceeds MaxSize 4: 5 bytes "AQIDBAU="): excluded via target.refused so read-back
+  //    keeps prior baseline and never launders the refused value as in sync against <Data>.
+  const liveRefused = new Map([[refId, "AQIDBAU="]]);
+  const rbRefused = await classify(cfg).readState(asDev(dev), cfg.mask, {
+    liveParams: liveRefused,
+    baseParams: new Map([[refId, "AQI="]]),
+    moduleInstances: [],
+    configFor: () => ({ shown: all, active: all, values: liveRefused }),
+  });
+  expect(rbRefused.paramBase.get(refId)).toBe("AQI=");
+  const rbRefusedEmpty = await classify(cfg).readState(asDev(dev), cfg.mask, {
+    liveParams: liveRefused,
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: all, active: all, values: liveRefused }),
+  });
+  expect(rbRefusedEmpty.paramBase.has(refId)).toBe(false);
+
+  // 4. Contested union overlap (disagreeing ParameterRef order vs tree order) on a TypeRawData length byte:
+  //    write refuses (PARAM_UNION_OVERLAP), and read-back adds the raw-data ref to target.refused so it does not
+  //    decode the clobbered length byte as a truncated value.
+  const U = "M-0005_A-0014-01-0001";
+  const rawRef = `${U}_UP-raw_R`, numRef = `${U}_UP-len_R`;
+  const unionXml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="${U}" ApplicationNumber="14" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="RawUnionContest">
+<Static>
+<Code><RelativeSegment Id="${U}_RS-4" Name="P" LoadStateMachine="4" Size="8"/></Code>
+<ParameterTypes>
+  <ParameterType Id="${U}_PT-r"><TypeRawData MaxSize="4"/></ParameterType>
+  <ParameterType Id="${U}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType>
+</ParameterTypes>
+<Parameters>
+  <Union SizeInBit="64"><Memory CodeSegment="${U}_RS-4" Offset="0" BitOffset="0"/>
+    <Parameter Id="${U}_UP-raw" ParameterType="${U}_PT-r" Text="Raw" Offset="0" BitOffset="0" Value="AQID"/>
+    <Parameter Id="${U}_UP-len" ParameterType="${U}_PT-8" Text="Len" Offset="3" BitOffset="0" Value="1"/>
+  </Union>
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${rawRef}" RefId="${U}_UP-raw"/>
+  <ParameterRef Id="${numRef}" RefId="${U}_UP-len"/>
+</ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B">
+  <ParameterRefRef RefId="${numRef}"/>
+  <ParameterRefRef RefId="${rawRef}"/>
+</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  const cfgU = parseAppConfig(unionXml);
+  expect(() => buildRelativeSegmentTarget(cfgU, new Map(), APP_PROGRAM)).toThrow(expect.objectContaining({ code: "PARAM_UNION_OVERLAP" }));
+  const devU = new MockReadDevice({ [APP_PROGRAM]: 0x4000, 1: 0x5010, 2: 0x5020, 3: 0x5030 });
+  seedBytes(devU, 0x4000, Buffer.from([0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x00])); // clobbered length 1 -> would decode as "AQ=="
+  for (const obj of [1, 2, 3]) { devU.mem.set(0x5000 + obj * 0x10, 0); devU.mem.set(0x5000 + obj * 0x10 + 1, 0); }
+  const allU = new Set([rawRef, numRef]);
+  const rbU = await classify(cfgU).readState(asDev(devU), cfgU.mask, {
+    liveParams: new Map(),
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: allU, active: allU, values: new Map([[rawRef, "AQID"], [numRef, "1"]]) }),
+  });
+  expect(rbU.paramBase.has(rawRef)).toBe(false); // excluded via target.refused, never records truncated "AQ=="
+
+  // Even when both active union members agree on the shared length byte in the project (both write 3),
+  // read-back still excludes the raw-data ref because a device value of 1 at that byte cannot be attributed.
+  const cfgUAgree = parseAppConfig(unionXml.replace('Value="1"', 'Value="3"'));
+  const rbUAgree = await classify(cfgUAgree).readState(asDev(devU), cfgUAgree.mask, {
+    liveParams: new Map(),
+    baseParams: new Map(),
+    moduleInstances: [],
+    configFor: () => ({ shown: allU, active: allU, values: new Map([[rawRef, "AQID"], [numRef, "3"]]) }),
+  });
+  expect(rbUAgree.paramBase.has(rawRef)).toBe(false);
+});

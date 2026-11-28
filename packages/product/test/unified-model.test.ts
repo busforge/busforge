@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseAppConfig } from "../src/appconfig.ts";
 import { parseApplication, toAppModel } from "../src/application.ts";
 import { buildParameterImage, decodeParameterImage } from "../src/image.ts";
+import { buildRelativeSegmentTarget, buildAbsoluteSegmentTargets } from "../src/deviceimage.ts";
 
 // One parser feeds both the UI (parseAppConfig) and the image (parseApplication is
 // now a projection of it). These tests pin the contract that lets the second parser
@@ -146,8 +147,7 @@ test("TypeTime projects to a Number base in the image model (config tags it Time
   expect(model.types.get("M-0005_A-0001-01-0001_PT-t")?.base).toBe("Number"); // image encodes as int
 });
 
-test("packed TypeTime projects to base Time with timeUnit, encodes proven layouts, and refuses unproven ones", async () => {
-  const { buildRelativeSegmentTarget, buildAbsoluteSegmentTargets } = await import("../src/deviceimage.ts");
+test("packed TypeTime projects to base Time with timeUnit, encodes proven layouts, and refuses unproven ones", () => {
   const relXml = (unitAttr: string, sizeInBit: number, value: string, opts: { le?: boolean; hidden?: boolean } = {}) => `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
 <ApplicationProgram Id="M-0005_A-0002-01-0001" ApplicationNumber="2" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="PackedTime">
@@ -229,4 +229,118 @@ ${opts.le ? `<Options ParameterByteOrder="LittleEndian"/>` : ""}
     .toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
   expect(() => buildAbsoluteSegmentTargets(parseAppConfig(absXml("PackedDaysHoursMinutesAndSeconds", 24, "86400", { hidden: true })), new Map()))
     .toThrow(expect.objectContaining({ code: "PARAM_TIME_UNSUPPORTED" }));
+});
+
+test("TypeRawData: relative targets own exact 4 + payload.length bytes, refuse unproven forms, and keep hidden defaults guarded", () => {
+  const relXml = (maxSizeAttr: string, value: string, opts: { le?: boolean; bit?: number; hidden?: boolean; access?: string; dataHex?: string; size?: number; downInv?: string } = {}) => {
+    const size = opts.size ?? 16;
+    const data = opts.dataHex ? `<Data>${Buffer.from(opts.dataHex, "hex").toString("base64")}</Data>` : "";
+    const optionsAttrs = [
+      opts.le ? `ParameterByteOrder="LittleEndian"` : "",
+      opts.downInv ? `DownloadInvisibleParameters="${opts.downInv}"` : "",
+    ].filter(Boolean).join(" ");
+    return `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="M-0005_A-0004-01-0001" ApplicationNumber="4" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="RelRaw">
+<Static>
+<Code><RelativeSegment Id="M-0005_A-0004-01-0001_RS-4-0" Name="P" LoadStateMachine="4" Size="${size}">${data}</RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="M-0005_A-0004-01-0001_PT-r"><TypeRawData${maxSizeAttr}/></ParameterType></ParameterTypes>
+<Parameters><Parameter Id="M-0005_A-0004-01-0001_P-1" ParameterType="M-0005_A-0004-01-0001_PT-r" ${opts.access ? `Access="${opts.access}" ` : ""}Text="Raw" Value="${value}"><Memory CodeSegment="M-0005_A-0004-01-0001_RS-4-0" Offset="2" BitOffset="${opts.bit ?? 0}"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="M-0005_A-0004-01-0001_P-1_R" RefId="M-0005_A-0004-01-0001_P-1"/></ParameterRefs>
+${optionsAttrs ? `<Options ${optionsAttrs}/>` : ""}
+</Static>
+<Dynamic>${opts.hidden ? "" : `<ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B"><ParameterRefRef RefId="M-0005_A-0004-01-0001_P-1_R"/></ParameterBlock></ChannelIndependentBlock>`}</Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  };
+
+  // Active 3-byte payload in MaxSize=8: owns ONLY offsets 2..8 (7 bytes), leaves 9..13 unowned and untouched.
+  const cfg = parseAppConfig(relXml(' MaxSize="8"', "AQID", { dataHex: "aa".repeat(16) }));
+  const target = buildRelativeSegmentTarget(cfg, new Map(), 4)!;
+  expect(target.bytes.toString("hex")).toBe("aaaa00000003010203aaaaaaaaaaaaaa");
+  expect(target.owned).toEqual([0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0]);
+  expect(target.verify).toEqual(target.owned);
+  expect(target.refused.size).toBe(0);
+
+  // Active Access="None" payload (> MAX_INT_BYTES = 6 B): owned (12 B = 4 + 8) but excluded from verify.
+  const b8 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).toString("base64");
+  const accNone = buildRelativeSegmentTarget(parseAppConfig(relXml(' MaxSize="8"', b8, { access: "None" })), new Map(), 4)!;
+  expect(accNone.bytes.subarray(2, 14).toString("hex")).toBe("000000080102030405060708");
+  expect(accNone.owned.slice(2, 14).every((m) => m === 0xff)).toBe(true);
+  expect(accNone.verify.every((m) => m === 0)).toBe(true);
+
+  // Active empty payload "" (M-020D): owns ONLY 4 bytes (00 00 00 00).
+  const emptyTarget = buildRelativeSegmentTarget(parseAppConfig(relXml(' MaxSize="8"', "", { dataHex: "bb".repeat(16) })), new Map(), 4)!;
+  expect(emptyTarget.bytes.subarray(2, 6).toString("hex")).toBe("00000000");
+  expect(emptyTarget.owned).toEqual([0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+  // Refused active forms (bad base64, > MaxSize, LE, bit != 0, missing MaxSize) throw on write and record target.refused in read-back mode.
+  for (const [xmlStr, code] of [
+    [relXml(' MaxSize="8"', "not-base64"), "PARAM_VALUE_OUT_OF_RANGE"],
+    [relXml(' MaxSize="2"', "AQID"), "PARAM_VALUE_OUT_OF_RANGE"],
+    [relXml(' MaxSize="8"', "AQID", { le: true }), "PARAM_BYTE_ORDER_UNSUPPORTED"],
+    [relXml(' MaxSize="8"', "AQID", { bit: 4 }), "PARAM_RAW_DATA_UNSUPPORTED"],
+    [relXml("", "AQID"), "PARAM_RAW_DATA_UNSUPPORTED"],
+  ] as const) {
+    const bad = parseAppConfig(xmlStr);
+    expect(() => buildRelativeSegmentTarget(bad, new Map(), 4)).toThrow(expect.objectContaining({ code }));
+    const rb = buildRelativeSegmentTarget(bad, new Map(), 4, { textRefusals: "skip" })!;
+    expect(rb.owned.every((m) => m === 0)).toBe(true);
+    expect(rb.refused.has("M-0005_A-0004-01-0001_P-1_R")).toBe(true);
+  }
+
+  // Hidden TypeRawData under MinEtsVersion 5.0: non-zero default over zero template refuses (PARAM_HIDDEN_UNSUPPORTED);
+  // empty default "" over zero template agrees with template and stays unowned; read-back records hiddenRefused.
+  const hiddenDiff = parseAppConfig(relXml(' MaxSize="8"', "AQID", { hidden: true }));
+  expect(() => buildRelativeSegmentTarget(hiddenDiff, new Map(), 4)).toThrow(expect.objectContaining({ code: "PARAM_HIDDEN_UNSUPPORTED" }));
+  const hiddenRb = buildRelativeSegmentTarget(hiddenDiff, new Map(), 4, { textRefusals: "skip" })!;
+  expect(hiddenRb.hiddenRefused.has("M-0005_A-0004-01-0001_P-1_R")).toBe(true);
+
+  const hiddenSame = parseAppConfig(relXml(' MaxSize="8"', "", { hidden: true }));
+  const sameTarget = buildRelativeSegmentTarget(hiddenSame, new Map(), 4)!;
+  expect(sameTarget.owned.every((m) => m === 0)).toBe(true);
+
+  // Relative segment outside System B LSM 4 (non-LSM-4 or non-System-B mask) refuses on write and skips in read-back.
+  const lsm3Cfg = parseAppConfig(relXml(' MaxSize="8"', "AQID").replace('LoadStateMachine="4"', 'LoadStateMachine="3"'));
+  expect(() => buildRelativeSegmentTarget(lsm3Cfg, new Map(), 3)).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+  const lsm3Rb = buildRelativeSegmentTarget(lsm3Cfg, new Map(), 3, { textRefusals: "skip" })!;
+  expect(lsm3Rb.owned.every((m) => m === 0)).toBe(true);
+  expect(lsm3Rb.refused.has("M-0005_A-0004-01-0001_P-1_R")).toBe(true);
+
+  const s7RelCfg = parseAppConfig(relXml(' MaxSize="8"', "AQID").replace('MaskVersion="MV-07B0"', 'MaskVersion="MV-0705"'));
+  expect(() => buildRelativeSegmentTarget(s7RelCfg, new Map(), 4)).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+  const s7RelRb = buildRelativeSegmentTarget(s7RelCfg, new Map(), 4, { textRefusals: "skip" })!;
+  expect(s7RelRb.owned.every((m) => m === 0)).toBe(true);
+  expect(s7RelRb.refused.has("M-0005_A-0004-01-0001_P-1_R")).toBe(true);
+
+  // Idle-union TypeRawData with both a user-facing ref (matching zero template) and a sibling Access="None" ref
+  // (holding a different value): skips the sibling Access="None" ref like non-RawData idle unions.
+  const U = "M-0005_A-0005-01-0001";
+  const idleUnionCfg = parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0005"><ApplicationPrograms>
+<ApplicationProgram Id="${U}" ApplicationNumber="5" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="IdleUnionRaw">
+<Static>
+<Code><RelativeSegment Id="${U}_RS-4" Name="P" LoadStateMachine="4" Size="16"/></Code>
+<ParameterTypes>
+  <ParameterType Id="${U}_PT-r"><TypeRawData MaxSize="8"/></ParameterType>
+  <ParameterType Id="${U}_PT-s"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="1"/></ParameterType>
+</ParameterTypes>
+<Parameters>
+  <Parameter Id="${U}_P-1" ParameterType="${U}_PT-s" Text="Sel" Value="0"><Memory CodeSegment="${U}_RS-4" Offset="0" BitOffset="0"/></Parameter>
+  <Union SizeInBit="96"><Memory CodeSegment="${U}_RS-4" Offset="2" BitOffset="0"/>
+    <Parameter Id="${U}_UP-1" ParameterType="${U}_PT-r" Text="Raw" Offset="0" BitOffset="0" Value="" DefaultUnionParameter="true"/>
+  </Union>
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${U}_P-1_R" RefId="${U}_P-1"/>
+  <ParameterRef Id="${U}_UP-1_R-user" RefId="${U}_UP-1" Value=""/>
+  <ParameterRef Id="${U}_UP-1_R-none" RefId="${U}_UP-1" Access="None" Value="AQID"/>
+</ParameterRefs>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="PB-1" Name="B">
+  <ParameterRefRef RefId="${U}_P-1_R"/>
+  <choose ParamRefId="${U}_P-1_R"><when test="1"><ParameterRefRef RefId="${U}_UP-1_R-user"/></when></choose>
+</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+  const idleTarget = buildRelativeSegmentTarget(idleUnionCfg, new Map(), 4, { ownIdleUnionDefaults: true })!;
+  expect(idleTarget.owned.slice(2).every((m) => m === 0)).toBe(true);
 });

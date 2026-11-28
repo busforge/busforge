@@ -17,9 +17,10 @@ import { loadProceduresOf, type LoadProcedures } from "./loadproc.ts";
 export interface EnumOption { value: number; text: string; id: string; displayOrder: number; binary?: Buffer; }
 export interface CfgType {
   id: string;
-  base: "Value" | "BinaryValue" | "Number" | "Float" | "Text" | "Color" | "Time" | "IPAddress" | "Other";
+  base: "Value" | "BinaryValue" | "Number" | "Float" | "Text" | "Color" | "Time" | "IPAddress" | "RawData" | "Other";
   kind: string; // the raw ETS inner tag (TypeFloat, TypeTime, ...), for labelling unsupported types
   sizeInBit: number;
+  maxSize?: number;   // TypeRawData MaxSize (max payload bytes, excluding the 4-byte length prefix)
   signed: boolean;
   enums: EnumOption[];
   min?: number;
@@ -54,6 +55,8 @@ export interface CfgParam {
   unionId?: string;
   unionDefault?: boolean;
   patchAlways?: boolean;
+  // Parameter@CustomerAdjustable="true": end-customer adjustable on the device (e.g. runtime schedules).
+  customerAdjustable?: boolean;
   // For a module-def parameter: the Argument id its <Memory> Offset is relative to
   // (Memory@BaseOffset). The effective device offset is `offset + <instance value of
   // that argument>`; the per-instance base is resolved either from the project 0.xml
@@ -66,7 +69,7 @@ export interface CfgParam {
 // `text`/`suffix` are the ref's own Text/SuffixText, which ETS shows instead of its Parameter's;
 // `textParamRefId` feeds the {{0}} / {{0:default}} placeholder in that text.
 // `initialValue`: the ref's own InitialValue (initialValues in config.ts), absent where it declares none.
-export interface CfgParamRef { id: string; paramId: string; value?: string; access?: string; displayOrder?: number; moduleDefId?: string; text?: string; suffix?: string; textParamRefId?: string; initialValue?: string; }
+export interface CfgParamRef { id: string; paramId: string; value?: string; access?: string; displayOrder?: number; moduleDefId?: string; text?: string; suffix?: string; textParamRefId?: string; initialValue?: string; customerAdjustable?: boolean; }
 export interface CfgSegment { id: string; lsm: number; size: number; data: Buffer; mask?: Buffer; }
 // An absolute-addressed memory segment (Code/AbsoluteSegment). Used by the MV-0705
 // parameter model, where parameters live in an EEPROM segment at a FIXED address
@@ -602,6 +605,7 @@ function parseTypes(staticKids: ONode[]): Map<string, CfgType> {
     // SizeInBit, so pin it to 32.
     else if (tag === "TypeTime") base = "Time";
     else if (tag === "TypeIPAddress") base = "IPAddress";
+    else if (tag === "TypeRawData") base = "RawData";
     // KNX TypeNumber@Type is "signedInt" / "unsignedInt". Test for signedness
     // exactly: a naive includes("signed") also matches "unsignedInt", which would
     // mis-decode every unsigned value >= 128 as negative on read-back.
@@ -613,10 +617,14 @@ function parseTypes(staticKids: ONode[]): Map<string, CfgType> {
     // 0x42487625). The codec keys IEEE vs DPT-9 off sizeInBit (32 vs 16), so the width must be
     // right here. An explicit SizeInBit, if ever present, still wins.
     const floatWidth = String(ia.Encoding ?? "").includes("IEEE-754 Single") ? 32 : 16;
+    const rawMaxSize = tag === "TypeRawData" && ia.MaxSize !== undefined
+      ? (/^\d+$/.test(ia.MaxSize) ? Number(ia.MaxSize) : NaN)
+      : undefined;
     out.set(id, {
       id, base, kind: tag,
       // IP host address is 4 bytes; ETS leaves SizeInBit unset, so pin it to 32.
       sizeInBit: base === "IPAddress" ? 32 : Number(ia.SizeInBit ?? (base === "Float" ? floatWidth : 0)),
+      ...(rawMaxSize !== undefined ? { maxSize: rawMaxSize } : {}),
       signed: typeAttr.includes("signed") && !typeAttr.includes("unsigned"),
       enums,
       min: num(ia.minInclusive),
@@ -661,6 +669,7 @@ function parseParams(staticKids: ONode[], unionScope: string): { params: Map<str
       baseOffsetArg: unionMem ? unionMem.BaseOffset : ma?.BaseOffset,
       ...(a.BaseValue !== undefined ? { baseValueArg: a.BaseValue } : {}),
       patchAlways: a.LegacyPatchAlways === "true" || undefined,
+      customerAdjustable: a.CustomerAdjustable === "true" || undefined,
       union: union || undefined,
       unionId,
       unionDefault: a.DefaultUnionParameter === "true" || undefined,
@@ -727,7 +736,8 @@ function parseRefs(staticKids: ONode[]): Map<string, CfgParamRef> {
   for (const r of container ? childrenByTag(kidsOf(container), "ParameterRef") : []) {
     const a = attrsOf(r);
     refs.set(a.Id, { id: a.Id, paramId: a.RefId, value: a.Value, access: a.Access, displayOrder: a.DisplayOrder !== undefined ? Number(a.DisplayOrder) : undefined, text: a.Text, suffix: a.SuffixText, textParamRefId: a.TextParameterRefId,
-      ...(a.InitialValue !== undefined ? { initialValue: a.InitialValue } : {}) });
+      ...(a.InitialValue !== undefined ? { initialValue: a.InitialValue } : {}),
+      ...(a.CustomerAdjustable === "true" ? { customerAdjustable: true } : {}) });
   }
   return refs;
 }

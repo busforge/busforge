@@ -2,15 +2,15 @@ import { effectiveParamDefault, isSubModuleInstance, resolveParamRef, sameParamV
 import { toAppModel, type Param, type ParamType } from "./application.ts";
 import { buildDeviceConfig, decodeTextEntities, isSkippedRepeat, readingsOf, refuseUnreachedInstances, unsettledDefaultRefusal, type DeviceConfigBuild } from "./config.ts";
 import { resolveModuleInstances } from "./modules.ts";
-import { byteWidth, MAX_INT_BYTES, encode, textLength } from "./image.ts";
+import { byteWidth, MAX_INT_BYTES, encode, rawDataSegmentBytes, textLength, validRawMaxSize } from "./image.ts";
 import { ProductError } from "./errors.ts";
 import { maskInfo } from "./masks.ts";
 import { applyCalculations, instanceMarker, paramKey, steeringParamIds, type CalculationRun } from "./calculations.ts";
 
 // `textRefusals: "skip"`: a text or packed-time parameter the codec refuses (and, on the relative segment,
-// a colour) is left unowned instead of failing the build, and so are the bits two active members of one
-// union contest (noteUnionWrite). Only for the read-back, which compares what it can and does not write;
-// every path that writes keeps the refusal.
+// a colour or raw-data parameter) is left unowned instead of failing the build, and so are the bits two
+// active members of one union contest (noteUnionWrite). Only for the read-back, which compares what it can
+// and does not write; every path that writes keeps the refusal.
 type TextRefusals = "refuse" | "skip";
 const isTextRefusal = (e: unknown): boolean => e instanceof ProductError && e.code.startsWith("PARAM_TEXT_");
 
@@ -94,15 +94,16 @@ export function constantParams(app: AppConfig): Map<string, string> {
 
 // The constant parameters (constantParams) of one segment that hold their bits alone: no other
 // parameter placed there (a union member, a module instance's parameter) shares one of them. A colour
-// in the RGB or HSV space holds three bytes (colorBits); a segment that holds a parameter of any other
-// unknown width has none, since that parameter's bits cannot be told.
+// in the RGB or HSV space holds three bytes (colorBits) and a TypeRawData with valid MaxSize reserves
+// 4 + MaxSize bytes (rawBits); a segment that holds a parameter of any other unknown width has none,
+// since that parameter's bits cannot be told.
 function constantsAlone(app: AppConfig, params: { typeId: string; offset?: number; bitOffset?: number; id: string }[], types: Map<string, { sizeInBit: number }>, size: number): Set<string> {
   const constants = constantParams(app);
   const users = new Array<number>(size * 8).fill(0);
   const span = (p: (typeof params)[number]) => {
     if (p.offset === undefined) return null;
     const declared = types.get(p.typeId)?.sizeInBit;
-    const width = declared && Number.isFinite(declared) ? declared : colorBits(app, p.typeId);
+    const width = declared && Number.isFinite(declared) ? declared : colorBits(app, p.typeId) ?? rawBits(app, p.typeId);
     if (!width) return "unknown" as const;
     const from = p.offset * 8 + (p.bitOffset ?? 0);
     return { from, to: Math.min(from + width, size * 8) };
@@ -363,11 +364,11 @@ function absoluteSegmentTargets(
       const type = model.types.get(param.typeId);
       const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
       if (sized) markOwned(v === undefined ? hidden : placed, [], param.offset, param.bitOffset, type!.sizeInBit, seg.size, false);
-      const bits = type && type.base !== "Color" && sized ? type.sizeInBit : colorBits(app, param.typeId) ?? 8;
+      const bits = type && type.base !== "Color" && type.base !== "RawData" && sized ? type.sizeInBit : colorBits(app, param.typeId) ?? rawBits(app, param.typeId) ?? 8;
       // A module instance's parameter and ref are the ModuleDef's, with the instance in their ids.
       const cfgParam = app.params.get(ref.paramId.replace(INSTANCE, "")), cfgRef = app.refs.get(ref.id.replace(INSTANCE, ""));
       if (v === undefined && type && cfgParam && !shown.has(ref.paramId)) {
-        const plain = (sized || type.base === "Time") && type.base !== "Color" && type.base !== "Text" && !cfgParam.union && !INSTANCE.test(ref.id);
+        const plain = (sized || type.base === "Time") && type.base !== "Color" && type.base !== "Text" && type.base !== "RawData" && !cfgParam.union && !INSTANCE.test(ref.id);
         const defVal = cfgParam.baseValueArg !== undefined ? effectiveParamDefault(app, ref.id, instances) : (param.value ?? cfgParam.value);
         unshown.push({ refId: ref.id, param, type, bits, plain, value: defVal, accessNone: isAccessNone(cfgParam, cfgRef) });
       }
@@ -376,10 +377,11 @@ function absoluteSegmentTargets(
       // A module instance's ref is the ModuleDef's, as <ParameterCalculation> names it, with the instance in its id.
       if (v !== undefined || app.calculationRefs.has(ref.id) || app.calculationRefs.has(ref.id.replace(/_M-\d+_MI-\d+/, ""))) markOwned(activeBits, [], param.offset, param.bitOffset, bits, seg.size, false);
       if (v === undefined) continue; // not visible / not active: decided below (`unshown`)
-      if (!type || (!sized && type.base !== "Time")) continue;
-      // A colour on these segments: no ETS capture of a product with absolute segments shows one, so the
-      // bytes stay unowned and refuseColorWrites refuses an operation that would have to write one.
-      if (type.base === "Color") continue;
+      if (!type || (!sized && type.base !== "Time" && type.base !== "RawData")) continue;
+      // A colour or raw-data parameter on these segments: no ETS capture of a product with absolute segments shows
+      // one, so the bytes stay unowned and refuseColorWrites / refuseRawDataWrites refuse an operation that would
+      // have to write one.
+      if (type.base === "Color" || type.base === "RawData") continue;
       // An active text parameter on System 7 takes the codec's layout, its characters and a closing zero:
       // ETS's partial download activating the Theben Meteodata 140 S's threshold channel C14 (MV-0701)
       // wrote "20,0" into a 5-byte field as 32 30 2c 30 00 and "1,0" into a 4-byte field as 31 2c 30 00,
@@ -440,7 +442,7 @@ function absoluteSegmentTargets(
     // A parameter the configuration does not show, where no active one holds its bits: as hiddenParameterRule says.
     // One written at its default stays unowned, like the <Data> bits around it: the image holds the value ETS
     // writes there, and `dataBits` takes it (refuseHiddenBytes guards it as it guards <Data>). A union member, a
-    // module instance's parameter, a text and a colour are written at their default by no ETS download Busforge has.
+    // module instance's parameter, a text, a colour and a raw-data parameter are written at their default by no ETS download Busforge has.
     // Two such defaults on the same bits that disagree are refused: which one ETS writes is not shown.
     const defaulted = new Array<number>(seg.size).fill(0);
     const skippedHidden = new Array<number>(seg.size).fill(0);
@@ -466,7 +468,7 @@ function absoluteSegmentTargets(
           throw e;
         }
       } else {
-        written = u.type.base === "Color" ? null : withValue(img, u.param, u.type, u.value);
+        written = u.type.base === "Color" || u.type.base === "RawData" ? null : withValue(img, u.param, u.type, u.value);
       }
       if (ov.kind === "none" && rule === "default" && u.plain && written && !holdsBits(defaulted, u.param, u.bits)) {
         written.copy(img);
@@ -489,6 +491,7 @@ function absoluteSegmentTargets(
         throw hiddenRefusal(u.refId, `offset ${u.param.offset} of ${segId}`, rule !== "default" ? rule.refuse
           : ov.kind === "partial" ? "it partially overlaps an active parameter on the same byte, and no ETS download shows whether ETS writes its uncovered bits at its default"
           : u.plain && written ? "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes"
+          : u.type.base === "RawData" ? "no ETS download shows whether ETS writes a hidden raw-data parameter at its default"
           : "no ETS download shows whether ETS writes a hidden union member, module parameter, text or colour at its default");
       }
     }
@@ -737,7 +740,9 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     // module in another LSM would pollute the span and exclude unrelated offsets here.
     if (p.codeSegment && model.segments.find((s) => s.id === p.codeSegment)?.lsm !== lsm) continue;
     const t = model.types.get(p.typeId);
-    const n = t ? byteWidth(t.sizeInBit, p.bitOffset) : 1;
+    const n = t?.base === "RawData"
+      ? (validRawMaxSize(t.maxSize) ? 4 + t.maxSize : 1)
+      : t ? byteWidth(t.sizeInBit, p.bitOffset) : 1;
     const key = ref.id.match(/MD-\d+_M-\d+_MI-\d+/)?.[0];
     if (!key) continue;
     const s = spanByInst.get(key) ?? { min: Infinity, max: -Infinity };
@@ -761,11 +766,13 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const hiddenRefused = new Set<string>();
   const unionWrites: UnionWrites = new Map(), treeOrder = treeOrderOf(app, active);
   const contested = opts.textRefusals === "skip" ? new Array<number>(seg.size).fill(0) : null;
+  const rawPlacements: { refId: string; paramId: string; offset: number; len: number }[] = [];
 
   type PendingWrite = { refId: string; paramId: string; param: Param; cfgParam: ReturnType<typeof app.params.get>; value: string };
   const pendingHidden: PendingWrite[] = [];
   const pendingIdleUnion: PendingWrite[] = [];
   const family = maskInfo(app.mask).family;
+  const rawDataAllowed = family === "system-b" && lsm === 4;
   const declared = `DownloadInvisibleParameters ${app.downloadInvisibleParameters === undefined ? "not declared" : `"${app.downloadInvisibleParameters}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
 
   const writeParam = (
@@ -779,7 +786,7 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     if (param.offset === undefined) return;
     const type = model.types.get(param.typeId);
     const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
-    if (!type || (!sized && type.base !== "Time")) return;
+    if (!type || (!sized && type.base !== "Time" && type.base !== "RawData")) return;
     // Active parameters always win over inactive hidden/idle-union defaults on overlapping bits, regardless of ref order.
     // A full bit overlap is skipped cleanly; a partial overlap refuses whenever uncovered bits would differ from the template.
     if (kind !== "active" && sized) {
@@ -811,30 +818,45 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       throw hiddenRefusal(refId, `offset ${param.offset} of the parameter segment (LSM ${lsm})`, "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes");
     }
     let wrote: boolean;
-    const span = sized ? byteWidth(type.sizeInBit, param.bitOffset) : 0;
-    const before = Number.isInteger(param.offset) && param.offset >= 0
-      ? Buffer.from(img.subarray(param.offset, param.offset + span))
-      : Buffer.alloc(0);
+    let writtenBits = type.sizeInBit;
+    let rawWrittenLen: number | undefined;
+    let before = Buffer.alloc(0);
     try {
-      wrote = encode(img, param.offset, param.bitOffset, type, v);
+      if (type.base === "RawData") {
+        if (!rawDataAllowed) {
+          throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `TypeRawData parameter ${param.id} on ${family} LSM ${lsm}: no ETS download shows TypeRawData outside System B LSM 4`);
+        }
+        const raw = rawDataSegmentBytes(img.length, param.offset, param.bitOffset, type, v);
+        rawWrittenLen = raw.length;
+        writtenBits = raw.length * 8;
+        before = Buffer.from(img.subarray(param.offset, param.offset + raw.length));
+        raw.copy(img, param.offset);
+        wrote = true;
+      } else {
+        if (sized && Number.isInteger(param.offset) && param.offset >= 0) {
+          before = Buffer.from(img.subarray(param.offset, param.offset + byteWidth(type.sizeInBit, param.bitOffset)));
+        }
+        wrote = encode(img, param.offset, param.bitOffset, type, v);
+      }
     } catch (e) {
-      if (opts.textRefusals === "skip" && (isTextRefusal(e) || ((type.base === "Color" || type.base === "Time") && e instanceof ProductError))) {
+      if (opts.textRefusals === "skip" && (isTextRefusal(e) || ((type.base === "Color" || type.base === "Time" || type.base === "RawData") && e instanceof ProductError))) {
         refused.add(refId);
         return;
       }
       throw e;
     }
     if (!wrote) return;
-    if (kind === "active") markOwned(activeBits, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-    if (kind === "hidden") markOwned(hiddenDefaults, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-    noteUnionWrite(unionWrites, treeOrder, contested, app, refId, paramId, before, img, param.offset, param.bitOffset ?? 0, type.sizeInBit, `the parameter segment (LSM ${lsm})`);
+    if (contested && rawWrittenLen !== undefined) rawPlacements.push({ refId, paramId, offset: param.offset, len: rawWrittenLen });
+    if (kind === "active") markOwned(activeBits, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
+    if (kind === "hidden") markOwned(hiddenDefaults, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
+    noteUnionWrite(unionWrites, treeOrder, contested, app, refId, paramId, before, img, param.offset, param.bitOffset ?? 0, writtenBits, `the parameter segment (LSM ${lsm})`);
     if (kind === "hidden" && calculated.has(refId) && calculated.get(refId) !== v) defaulted.add(refId);
     const verifiable = cfgParam?.access !== "None"; // Parameter/@Access="None" stays owned but unverified
-    markOwned(owned, verify, param.offset, param.bitOffset, type.sizeInBit, seg.size, verifiable);
-    if (kind === "active" && !verifiable && cfgParam?.patchAlways) markOwned(markers, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
+    markOwned(owned, verify, param.offset, param.bitOffset, writtenBits, seg.size, verifiable);
+    if (kind === "active" && !verifiable && cfgParam?.patchAlways) markOwned(markers, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
     if (constants.has(param.id) && constantParams(app).get(param.id) === v) {
-      markOwned(constant, [], param.offset, param.bitOffset, type.sizeInBit, seg.size, false);
-      placements.push({ paramRefId: refId, paramId: param.id, offset: param.offset, bitOffset: param.bitOffset ?? 0, sizeInBit: type.sizeInBit });
+      markOwned(constant, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
+      placements.push({ paramRefId: refId, paramId: param.id, offset: param.offset, bitOffset: param.bitOffset ?? 0, sizeInBit: writtenBits });
     }
   };
 
@@ -845,10 +867,10 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     const cfgParam = app.params.get(ref.paramId);
     // An integer parameter wider than the integer codec (6 bytes) has no encoding Busforge knows;
     // it is never owned and the device byte is preserved. A BinaryValue parameter of any width
-    // writes its enumeration's bytes, a text parameter its characters, and a packed TypeTime
-    // reaches encode() so an unproven width refuses loudly.
+    // writes its enumeration's bytes, a text parameter its characters, a packed TypeTime reaches
+    // encode() so an unproven width refuses loudly, and a TypeRawData writes its 4-byte length + payload.
     const wType = model.types.get(param.typeId);
-    if (wType && wType.base !== "BinaryValue" && wType.base !== "Text" && wType.base !== "Time" && Number.isFinite(wType.sizeInBit) && byteWidth(wType.sizeInBit, param.bitOffset) > MAX_INT_BYTES) continue;
+    if (wType && wType.base !== "BinaryValue" && wType.base !== "Text" && wType.base !== "Time" && wType.base !== "RawData" && Number.isFinite(wType.sizeInBit) && byteWidth(wType.sizeInBit, param.bitOffset) > MAX_INT_BYTES) continue;
     // Value source / ownership, in priority order:
     //  - union member / module-instance param: own only when ACTIVE (overlap-safe).
     //  - any active param: own immediately in pass 1, use its resolved value.
@@ -870,7 +892,18 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       // `syn-param-calculation` writes it into its hidden output.
       const value = cfgParam.patchAlways && calc.computed.has(ref.id) ? calculated.get(ref.id) : param.value;
       const rule = hiddenRules.get(ref.paramId)!;
-      if (rule === "default") {
+      if (wType?.base === "RawData") {
+        if (rule !== "template") {
+          unshown.push({
+            refId: ref.id,
+            param,
+            type: wType,
+            value,
+            reason: rule === "default" ? "no ETS download shows whether ETS writes a hidden raw-data parameter at its default" : rule.refuse,
+            accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
+          });
+        }
+      } else if (rule === "default") {
         if (value !== undefined) pendingHidden.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
       } else if (rule !== "template") {
         unshown.push({ refId: ref.id, param, type: model.types.get(param.typeId), value, reason: rule.refuse, accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)) });
@@ -887,7 +920,29 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       && !activeUnions.has(cfgParam.unionId) && !inModuleRegion(param.offset)) {
       const value = calculated.get(ref.id) ?? app.refs.get(ref.id)?.value ?? param.value;
       const unionAccessNone = cfgParam.access === "None" || !hasUserFacingRef.has(ref.paramId);
-      if (unionAccessNone) {
+      if (wType?.base === "RawData") {
+        if (unionAccessNone) {
+          if (!(family === "system-b" && app.downloadInvisibleParameters === "None")) {
+            unshown.push({
+              refId: ref.id,
+              param,
+              type: wType,
+              value,
+              reason: "no ETS download shows whether ETS writes a hidden raw-data union default",
+              accessNone: true,
+            });
+          }
+        } else if (app.refs.get(ref.id)?.access !== "None") {
+          unshown.push({
+            refId: ref.id,
+            param,
+            type: wType,
+            value,
+            reason: "no ETS download shows whether ETS writes a hidden raw-data union default",
+            accessNone: false,
+          });
+        }
+      } else if (unionAccessNone) {
         if (!(family === "system-b" && app.downloadInvisibleParameters === "None")) {
           unshown.push({
             refId: ref.id,
@@ -916,15 +971,29 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     for (const u of ordered) {
       if (!u.type) continue;
       const finite = Number.isFinite(u.type.sizeInBit);
-      if (!finite && u.type.base !== "Time") continue;
-      const ov = finite ? bitOverlap(owned, u.param, u.type.sizeInBit) : null;
-      if (ov?.kind === "full") continue;
-      const written = withValue(img, u.param, u.type, u.value);
+      if (!finite && u.type.base !== "Time" && u.type.base !== "RawData") continue;
       const at = u.param.offset;
-      const span = finite ? byteWidth(u.type.sizeInBit, u.param.bitOffset) : 0;
-      const differs = !written || at === undefined || (ov?.kind === "partial"
-        ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
-        : !written.subarray(at, at + span).equals(template.subarray(at, at + span)));
+      let differs: boolean;
+      if (u.type.base === "RawData") {
+        let raw: Buffer | null = null;
+        if (rawDataAllowed && at !== undefined && u.value !== undefined) {
+          try { raw = rawDataSegmentBytes(img.length, at, u.param.bitOffset, u.type, u.value); }
+          catch (e) { if (!(e instanceof ProductError)) throw e; }
+        }
+        const ov = raw ? bitOverlap(owned, u.param, raw.length * 8) : null;
+        if (ov?.kind === "full") continue;
+        differs = !raw || at === undefined || (ov?.kind === "partial"
+          ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((raw[i - at] ^ template[i]) & free) !== 0; })
+          : !raw.equals(template.subarray(at, at + raw.length)));
+      } else {
+        const ov = finite ? bitOverlap(owned, u.param, u.type.sizeInBit) : null;
+        if (ov?.kind === "full") continue;
+        const written = withValue(img, u.param, u.type, u.value);
+        const span = finite ? byteWidth(u.type.sizeInBit, u.param.bitOffset) : 0;
+        differs = !written || at === undefined || (ov?.kind === "partial"
+          ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
+          : !written.subarray(at, at + span).equals(template.subarray(at, at + span)));
+      }
       if (differs) {
         if (opts.textRefusals === "skip") {
           hiddenRefused.add(u.refId);
@@ -934,7 +1003,20 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       }
     }
   }
-  if (contested) for (const [i, c] of contested.entries()) { owned[i] &= ~c; verify[i] &= ~c; markers[i] &= ~c; constant[i] &= ~c; }
+  if (contested) {
+    for (const [i, c] of contested.entries()) { owned[i] &= ~c; verify[i] &= ~c; markers[i] &= ~c; constant[i] &= ~c; }
+    for (const rp of rawPlacements) {
+      outer: for (let i = rp.offset; i < rp.offset + rp.len && i < contested.length; i++) {
+        if (contested[i]) { refused.add(rp.refId); break; }
+        // Exclude a raw-data ref from read-back whenever another active member of its union shares any of
+        // its bytes (even if both agreed in the project, device bytes there cannot be unambiguously attributed).
+        for (let b = 0; b < 8; b++) {
+          const writes = unionWrites.get(i * 8 + b);
+          if (writes && writes.some((w) => w.param !== rp.paramId)) { refused.add(rp.refId); break outer; }
+        }
+      }
+    }
+  }
   return { target: { lsm, size: seg.size, bytes: img, owned, verify, markers, constant, constants: placements, defaulted, refused, hiddenRefused }, taken };
 }
 
@@ -1088,6 +1170,13 @@ export function parameterMemoryBytes(app: AppConfig, segId: string, size: number
 function colorBits(app: AppConfig, typeId: string): number | undefined {
   const t = app.types.get(typeId);
   return t?.kind === "TypeColor" && (t.colorSpace === "RGB" || t.colorSpace === "HSV") ? 24 : undefined;
+}
+// A TypeRawData declares MaxSize (maximum payload bytes), reserving 4 + MaxSize bytes in memory (4-byte
+// big-endian length prefix + payload). Used conservatively for bit-overlap / constant-alone spans; actual
+// ownership of an active value covers only the 4 + payload.length bytes written.
+function rawBits(app: AppConfig, typeId: string): number | undefined {
+  const t = app.types.get(typeId);
+  return t?.kind === "TypeRawData" && validRawMaxSize(t.maxSize) ? (4 + t.maxSize) * 8 : undefined;
 }
 
 // The colour parameters with memory that a configuration activates, by ParameterRef id, with their values.

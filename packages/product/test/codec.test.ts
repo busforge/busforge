@@ -9,11 +9,11 @@ import type { AppModel, ParamType, Param, ParamRef, ParamBase } from "../src/app
 // hand-built models, including paths real fixtures may not exercise.
 
 const SEG = 64;
-function mk(types: Record<string, Partial<ParamType>>, params: Record<string, { type: string; offset: number; bit?: number; value?: string }>, segs = [{ id: "S", lsm: 4, size: SEG, data: Buffer.alloc(SEG) }]): AppModel {
+function mk(types: Record<string, Partial<ParamType>>, params: Record<string, { type: string; offset: number; bit?: number; value?: string }>, segs = [{ id: "S", lsm: 4, size: SEG, data: Buffer.alloc(SEG) }], mask = "MV-07B0"): AppModel {
   const t = new Map<string, ParamType>(Object.entries(types).map(([id, p]) => [id, { id, base: "Number" as ParamBase, sizeInBit: 8, signed: false, ...p }]));
   const p = new Map<string, Param>(Object.entries(params).map(([id, d]) => [id, { id, typeId: d.type, offset: d.offset, bitOffset: d.bit ?? 0, value: d.value }]));
   const r = new Map<string, ParamRef>([...p.keys()].map((id) => [`R-${id}`, { id: `R-${id}`, paramId: id }]));
-  return { mask: "MV", manufacturer: 0, appNumber: 0, version: 0, types: t, params: p, refs: r, segments: segs };
+  return { mask, manufacturer: 0, appNumber: 0, version: 0, types: t, params: p, refs: r, segments: segs };
 }
 const buildHex = (m: AppModel, vals: Record<string, string> = {}) =>
   buildParameterImage(m, 4, new Map(Object.entries(vals))).toString("hex");
@@ -449,5 +449,115 @@ describe("packed TypeTime codec", () => {
       expect(() => buildHex(le, { "R-Pt": "10" })).toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
       expect(decodeParameterImage(le, 4, Buffer.alloc(8)).has("R-Pt")).toBe(false);
     }
+  });
+});
+
+// ETS 6.4.1 full downloads on System B (private corpus captures/ets-sweep/):
+// - M-0001_A-3031-22-F7F8-O000A (P-151, MaxSize="516", 512 B base64): writes 00 00 02 00 + 512 decoded bytes
+//   (516 B total), leaving the remaining 4 bytes up to 4 + MaxSize untouched and unmasked in LoadedImage.
+// - M-020D_A-030C-03-5E52 (P-2 MaxSize="30716", P-3/P-4 MaxSize="16380", Value=""): writes only 00 00 00 00
+//   (4 B total), leaving the trailing bytes untouched on the wire.
+describe("TypeRawData codec (4-byte BE length prefix + decoded payload)", () => {
+  const seg16 = (fill = 0) => [{ id: "S", lsm: 4, size: 16, data: Buffer.alloc(16, fill) }];
+  const m = (fill = 0) => mk(
+    { Tr: { base: "RawData", sizeInBit: 0, maxSize: 8 } },
+    { Pr: { type: "Tr", offset: 2 } },
+    seg16(fill),
+  );
+
+  test("encodes 4-byte BE length + payload without padding trailing bytes and round-trips", () => {
+    // 3-byte payload in MaxSize=8 slot over 0xAA template: only bytes 2..8 (4 + 3 = 7 B) are overwritten.
+    const img = buildParameterImage(m(0xaa), 4, new Map([["R-Pr", "AQID"]]));
+    expect(img.toString("hex")).toBe("aaaa00000003010203aaaaaaaaaaaaaa");
+    expect(decodeParameterImage(m(), 4, img).get("R-Pr")).toBe("AQID");
+
+    // Empty value "" writes only 00 00 00 00 (4 B), leaving trailing bytes untouched (M-020D).
+    const emptyImg = buildParameterImage(m(0xbb), 4, new Map([["R-Pr", ""]]));
+    expect(emptyImg.toString("hex")).toBe("bbbb00000000bbbbbbbbbbbbbbbbbbbb");
+    expect(decodeParameterImage(m(), 4, emptyImg).get("R-Pr")).toBe("");
+
+    // Full MaxSize (8 B) payload fits and round-trips.
+    const fullB64 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).toString("base64");
+    expect(roundtrip(m(), { "R-Pr": fullB64 })["R-Pr"]).toBe(fullB64);
+  });
+
+  test("encodes a 512-byte payload (larger than MAX_INT_BYTES) as 00 00 02 00 + 512 bytes", () => {
+    const payload = Buffer.from(Array.from({ length: 512 }, (_, i) => i & 0xff));
+    const b64 = payload.toString("base64");
+    const big = mk(
+      { Tr: { base: "RawData", sizeInBit: 0, maxSize: 516 } },
+      { Pr: { type: "Tr", offset: 4 } },
+      [{ id: "S", lsm: 4, size: 530, data: Buffer.alloc(530, 0xee) }],
+    );
+    const img = buildParameterImage(big, 4, new Map([["R-Pr", b64]]));
+    expect(img.subarray(4, 8).toString("hex")).toBe("00000200");
+    expect(img.subarray(8, 520).equals(payload)).toBe(true);
+    expect(img.subarray(520, 524).toString("hex")).toBe("eeeeeeee"); // trailing 4 bytes up to 4 + MaxSize untouched
+    expect(decodeParameterImage(big, 4, img).get("R-Pr")).toBe(b64);
+  });
+
+  test("refuses malformed base64, non-canonical pad bits, whitespace, and payloads exceeding MaxSize", () => {
+    for (const bad of ["00", "01", "0000000201", "A===", "AB==", "AA==AA==", "AQ-_", " AQ==", "   ", "not!b64!"]) {
+      expect(() => buildHex(m(), { "R-Pr": bad })).toThrow(expect.objectContaining({ code: "PARAM_VALUE_OUT_OF_RANGE" }));
+    }
+    const tooLong = Buffer.alloc(9, 1).toString("base64"); // 9 B > MaxSize 8
+    expect(() => buildHex(m(), { "R-Pr": tooLong })).toThrow(expect.objectContaining({ code: "PARAM_VALUE_OUT_OF_RANGE" }));
+  });
+
+  test("refuses missing/invalid MaxSize, non-zero bit offset, invalid/out-of-bounds offset, and little-endian byte order", () => {
+    for (const maxSize of [undefined, 0, -1, 1.5, Number.NaN]) {
+      const badMax = mk({ Tr: { base: "RawData", sizeInBit: 0, maxSize } }, { Pr: { type: "Tr", offset: 0 } }, seg16());
+      expect(() => buildHex(badMax, { "R-Pr": "" })).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+      expect(decodeParameterImage(badMax, 4, Buffer.alloc(16)).has("R-Pr")).toBe(false);
+    }
+    for (const bit of [1, 4, 8]) {
+      const shifted = mk({ Tr: { base: "RawData", sizeInBit: 0, maxSize: 8 } }, { Pr: { type: "Tr", offset: 0, bit } }, seg16());
+      expect(() => buildHex(shifted, { "R-Pr": "AQ==" })).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+      expect(decodeParameterImage(shifted, 4, Buffer.alloc(16)).has("R-Pr")).toBe(false);
+    }
+    for (const offset of [-1, 0.5, 13, Number.NaN]) {
+      const badOff = mk({ Tr: { base: "RawData", sizeInBit: 0, maxSize: 8 } }, { Pr: { type: "Tr", offset } }, seg16());
+      expect(() => buildHex(badOff, { "R-Pr": "AQ==" })).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+      expect(decodeParameterImage(badOff, 4, Buffer.alloc(16)).has("R-Pr")).toBe(false);
+    }
+    const le = mk({ Tr: { base: "RawData", sizeInBit: 0, maxSize: 8, littleEndian: true } }, { Pr: { type: "Tr", offset: 0 } }, seg16());
+    expect(() => buildHex(le, { "R-Pr": "AQ==" })).toThrow(expect.objectContaining({ code: "PARAM_BYTE_ORDER_UNSUPPORTED" }));
+    expect(decodeParameterImage(le, 4, Buffer.alloc(16)).has("R-Pr")).toBe(false);
+  });
+
+  test("decode skips erased/corrupt length prefixes exceeding MaxSize or segment bounds", () => {
+    const overMax = Buffer.alloc(16);
+    overMax.writeUInt32BE(9, 2); // > MaxSize 8
+    expect(decodeParameterImage(m(), 4, overMax).has("R-Pr")).toBe(false);
+
+    const erased = Buffer.alloc(16, 0xff);
+    expect(decodeParameterImage(m(), 4, erased).has("R-Pr")).toBe(false);
+
+    const pastSeg = mk({ Tr: { base: "RawData", sizeInBit: 0, maxSize: 20 } }, { Pr: { type: "Tr", offset: 10 } }, seg16());
+    const trunc = Buffer.alloc(16);
+    trunc.writeUInt32BE(5, 10); // 10 + 4 + 5 = 19 > 16
+    expect(decodeParameterImage(pastSeg, 4, trunc).has("R-Pr")).toBe(false);
+  });
+
+  test("refuses TypeRawData outside System B LSM 4 on build and skips it on decode", () => {
+    const img = Buffer.alloc(16);
+    img.writeUInt32BE(3, 0);
+    img[4] = 1; img[5] = 2; img[6] = 3;
+    const lsm3 = mk(
+      { Tr: { base: "RawData", sizeInBit: 0, maxSize: 8 } },
+      { Pr: { type: "Tr", offset: 0, value: "AQID" } },
+      [{ id: "S3", lsm: 3, size: 16, data: Buffer.alloc(16) }],
+    );
+    expect(() => buildParameterImage(lsm3, 3, new Map())).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+    expect(decodeParameterImage(lsm3, 3, img).has("R-Pr")).toBe(false);
+
+    const s7 = mk(
+      { Tr: { base: "RawData", sizeInBit: 0, maxSize: 8 } },
+      { Pr: { type: "Tr", offset: 0, value: "AQID" } },
+      [{ id: "S4", lsm: 4, size: 16, data: Buffer.alloc(16) }],
+      "MV-0705",
+    );
+    expect(() => buildParameterImage(s7, 4, new Map())).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
+    expect(decodeParameterImage(s7, 4, img).has("R-Pr")).toBe(false);
   });
 });

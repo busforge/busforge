@@ -411,9 +411,11 @@ which no parameter takes).
 
 ## Which parameter types reach the image at all
 
-Only `Value` (enum/restriction), `Number`, `Float`, `IPAddress`, `Text` and an RGB `Color` are
-encoded into the parameter image. Time-of-day, a colour in any other space, raw data and unrecognised
-bases write nothing and therefore own nothing. Where no capture shows how ETS encodes a colour (any space
+Only `Value` (enum/restriction), `BinaryValue`, `Number`, `Float`, `IPAddress`, `Text`, proven packed
+`TypeTime` units, an RGB `Color` (System B) and `TypeRawData` (System B, LSM 4) are encoded into the
+parameter image. Time-of-day (`TypeDate`), a colour in any other space (or on an absolute segment),
+raw data on absolute segments or outside LSM 4, and unrecognised bases write nothing and therefore own
+nothing. Where no capture shows how ETS encodes a colour (any space
 but RGB, and every colour on an absolute segment, System 7), a parameter or structural flash refuses
 (`PARAM_COLOR_UNSUPPORTED`) when a colour in use differs from the configuration the device was last
 programmed with, or comes into use, and a full download, like the parameter flash of a device never
@@ -474,13 +476,24 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
   with by an `<Assign>` or a `<ParameterCalculation>` into one that does. The Jung 400021SE translates such `InitialValue`s on memoryless
   module texts its `<Assign>`s pass among themselves to name its pages; they keep their default.
 
-- **`TypeRawData` currently writes nothing.** An ETS download of an active `TypeRawData` parameter shows
-  a 4-byte big-endian byte length followed by the raw payload bytes, but Busforge does not yet encode
-  `TypeRawData`, so the segment's `<Data>` or the unit's bytes stay where it lies (including for active
-  `Access="None"` defaults). A raw-data parameter in use away from its default (a full download) or from
-  the configuration the device was last programmed with (a parameter or structural flash) refuses the
-  operation (`PARAM_RAW_DATA_UNSUPPORTED`), and on a device never programmed from this project the
-  parameter flash refuses one in use at any value: it would keep the unit's bytes there.
+- **`TypeRawData` on System B relative segments (LSM 4) writes a 4-byte big-endian length prefix
+  followed immediately by the decoded base64 payload bytes** (`4 + payload.length` bytes owned and
+  written; trailing bytes up to `4 + MaxSize` are left untouched, not zero-padded). Shown by ETS 6.4.1
+  downloads of a Siemens dimming actuator (512-byte base64 payload in a `MaxSize="516"` field written as
+  `00 00 02 00` plus 512 bytes, with the remaining 4 bytes unmasked and unwritten) and a DIVUS touch
+  controller (empty `Value=""` in `MaxSize="30716"` and `MaxSize="16380"` fields written as 4 bytes
+  `00 00 00 00` only, leaving the remaining bytes untouched). Read-back decodes the 4-byte big-endian
+  length and payload back to canonical base64, skipping corrupted lengths beyond `MaxSize` or segment
+  bounds, and excluding codec-refused project values from comparison. Malformed or non-canonical base64
+  and payloads exceeding `MaxSize` are refused (`PARAM_VALUE_OUT_OF_RANGE`); `ParameterByteOrder="LittleEndian"`
+  is refused (`PARAM_BYTE_ORDER_UNSUPPORTED`); non-zero bit offsets, missing/invalid `MaxSize`,
+  invalid/out-of-bounds offsets, and active `CustomerAdjustable="true"` raw-data parameters on a parameter
+  or structural flash are refused (`PARAM_RAW_DATA_UNSUPPORTED`). On absolute segments (System 7 / System 1)
+  and non-LSM-4 segments, no image writes `TypeRawData`: at its default a full download keeps the segment's
+  `<Data>`, while a value away from its default (full download) or from the last-programmed configuration
+  (parameter/structural flash), or any value in use on a never-programmed device, refuses
+  (`PARAM_RAW_DATA_UNSUPPORTED`). Hidden (inactive) `TypeRawData` parameters whose default differs from the
+  segment template are refused (`PARAM_HIDDEN_UNSUPPORTED`) where no capture shows ETS writing them.
 
 - **`TypeTime` is a raw unsigned integer for plain units** (seconds, minutes, hours, milliseconds,
   ten-millisecond and hundred-millisecond steps; hardware-confirmed for seconds: a 60-second duration

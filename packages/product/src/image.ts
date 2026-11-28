@@ -1,5 +1,6 @@
 import type { AppModel, ParamType } from "./application.ts";
 import { ProductError } from "./errors.ts";
+import { maskInfo } from "./masks.ts";
 
 // Build the parameter memory image for a load-state-machine segment from the
 // default segment data plus the effective parameter values. Effective value =
@@ -20,7 +21,10 @@ export function buildParameterImage(model: AppModel, lsm: number, instanceValues
     const v = instanceValues.get(ref.id) ?? param.value;
     if (v === undefined) continue;
     const type = model.types.get(param.typeId);
-    if (!type || (type.base !== "Time" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
+    if (!type || (type.base !== "Time" && type.base !== "RawData" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
+    if (type.base === "RawData" && (lsm !== 4 || maskInfo(model.mask).family !== "system-b")) {
+      throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `TypeRawData parameter ${param.id} on ${maskInfo(model.mask).family} LSM ${lsm}: no ETS download shows TypeRawData outside System B LSM 4`);
+    }
     encode(img, param.offset, param.bitOffset, type, v);
   }
   return img;
@@ -38,7 +42,8 @@ export function decodeParameterImage(model: AppModel, lsm: number, img: Buffer):
     if (!param || param.offset === undefined) continue;
     if (param.codeSegment && model.segments.find((s) => s.id === param.codeSegment)?.lsm !== lsm) continue;
     const type = model.types.get(param.typeId);
-    if (!type || !Number.isFinite(type.sizeInBit) || type.sizeInBit === 0) continue;
+    if (!type || (type.base !== "RawData" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
+    if (type.base === "RawData" && (lsm !== 4 || maskInfo(model.mask).family !== "system-b")) continue;
     const v = decode(img, param.offset, param.bitOffset, type);
     if (v === undefined) continue; // not represented in the image, or a field encode would refuse
     out.set(ref.id, v);
@@ -58,8 +63,8 @@ export function decodeAbsoluteImage(model: AppModel, segId: string, img: Buffer)
     if (!param || param.codeSegment !== segId || param.offset === undefined) continue;
     const type = model.types.get(param.typeId);
     if (!type || !Number.isFinite(type.sizeInBit) || type.sizeInBit === 0) continue;
-    // No capture shows a colour on an absolute segment, and buildAbsoluteSegmentTargets encodes none.
-    if (type.base === "Color") continue;
+    // No capture shows a colour or raw-data parameter on an absolute segment, and buildAbsoluteSegmentTargets encodes none.
+    if (type.base === "Color" || type.base === "RawData") continue;
     const v = decode(img, param.offset, param.bitOffset, type);
     if (v === undefined) continue; // not represented in the image, or a field encode would refuse
     out.set(ref.id, v);
@@ -75,7 +80,19 @@ export function decodeAbsoluteImage(model: AppModel, segId: string, img: Buffer)
 export function imageValueForm(model: AppModel, refId: string, value: string): string | undefined {
   const param = model.params.get(model.refs.get(refId)?.paramId ?? "");
   const type = param && model.types.get(param.typeId);
-  if (!param || !type || !Number.isFinite(type.sizeInBit) || type.sizeInBit === 0) return undefined;
+  if (!param || !type) return undefined;
+  if (type.base === "RawData") {
+    try {
+      // rawDataBytes validates canonical RFC 4648 base64, MaxSize, bit offset, and byte order;
+      // canonical input round-trips through decode() unchanged.
+      rawDataBytes(type, 0, param.bitOffset, value);
+      return value;
+    } catch (e) {
+      if (e instanceof ProductError) return undefined;
+      throw e;
+    }
+  }
+  if (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0) return undefined;
   const scratch = Buffer.alloc(byteWidth(type.sizeInBit, param.bitOffset));
   try {
     if (!encode(scratch, 0, param.bitOffset, type, value)) return undefined;
@@ -170,8 +187,10 @@ export const byteWidth = (sizeInBit: number, bitOffset = 0): number => Math.max(
 // The config-layer types encode() can represent in the parameter image. MUST stay in sync with
 // encode() below: everything else (a colour outside the RGB space, Other) writes nothing
 // and therefore is never programmed by a flash. Consumers use this to avoid claiming
-// such a parameter as "programmed" (e.g. the post-flash baseline reset).
-export const IMAGE_WRITABLE_BASES: ReadonlySet<string> = new Set(["Value", "BinaryValue", "Number", "Float", "IPAddress", "Text", "Time"]);
+// such a parameter as "programmed" (e.g. the post-flash baseline reset). For Color (RGB) and
+// RawData, absolute-segment flashes write nothing and rely on refuseColorWrites /
+// refuseRawDataWrites to refuse any unencoded write before baseline adoption runs.
+export const IMAGE_WRITABLE_BASES: ReadonlySet<string> = new Set(["Value", "BinaryValue", "Number", "Float", "IPAddress", "Text", "Time", "RawData"]);
 export const imageWritableType = (t: { base: string; colorSpace?: string }): boolean =>
   IMAGE_WRITABLE_BASES.has(t.base) || (t.base === "Color" && t.colorSpace === "RGB");
 
@@ -325,7 +344,72 @@ function packedTimeBytes(type: ParamType, offset: number, bit: number, valStr: s
   return Buffer.from([0x00, 0xff, 0xff]);
 }
 
+// TypeRawData: 4-byte big-endian payload byte length followed immediately by the decoded raw payload bytes
+// (4 + payload.length bytes written; trailing bytes up to 4 + MaxSize are NOT written or padded).
+// Shown by ETS 6.4.1 full downloads and LoadedImage records on System B (private corpus captures/ets-sweep/):
+//  - M-0001_A-3031-22-F7F8-O000A (P-151, MaxSize="516", 512 B base64): writes 00 00 02 00 + 512 decoded
+//    bytes = 516 bytes at offsets 3123..3638, leaving 3639..3642 unmasked (0x00) in LoadedImage and unwritten.
+//  - M-020D_A-030C-03-5E52 (P-2 MaxSize="30716", P-3/P-4 MaxSize="16380", Value=""): writes only 4 bytes
+//    (00 00 00 00) at each offset and leaves the remaining MaxSize bytes untouched on the wire.
+// Strict canonical RFC 4648 base64 (or empty string for 0 bytes): non-base64 characters, unpadded/mis-padded
+// strings, whitespace, or non-zero trailing pad bits are refused rather than silently accepted by Buffer.from.
+// Valid TypeRawData@MaxSize: a positive 32-bit unsigned integer (max payload bytes, excluding the 4-byte length prefix).
+export const validRawMaxSize = (maxSize: number | undefined): maxSize is number =>
+  maxSize !== undefined && Number.isSafeInteger(maxSize) && maxSize >= 1 && maxSize <= 0xffffffff;
+
+function decodeStrictBase64(valStr: string): Buffer | undefined {
+  if (valStr === "") return Buffer.alloc(0);
+  if (valStr.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(valStr)) {
+    return undefined;
+  }
+  const buf = Buffer.from(valStr, "base64");
+  if (buf.toString("base64") !== valStr) return undefined;
+  return buf;
+}
+
+export function rawDataBytes(type: ParamType, offset: number, bit: number, valStr: string): Buffer {
+  const where = `TypeRawData parameter type ${type.id} at offset ${offset}`;
+  if (!Number.isFinite(offset)) {
+    throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `TypeRawData parameter type ${type.id} has non-finite offset ${offset}`);
+  }
+  if (type.littleEndian) {
+    throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a ${where} in an application with little-endian parameters: its byte layout is not known`);
+  }
+  if (bit !== 0) {
+    throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `a ${where}: bit offset ${bit} has no ETS-proven byte layout (only bit 0 is shown)`);
+  }
+  const maxSize = type.maxSize;
+  if (!validRawMaxSize(maxSize)) {
+    throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `a ${where}: missing or invalid MaxSize (${String(maxSize)})`);
+  }
+  const payload = decodeStrictBase64(valStr);
+  if (!payload) {
+    throw new ProductError("PARAM_VALUE_OUT_OF_RANGE", `${where}: value is not valid canonical base64`);
+  }
+  if (payload.length > maxSize) {
+    throw new ProductError("PARAM_VALUE_OUT_OF_RANGE", `${where}: decoded payload is ${payload.length} bytes, exceeding declared MaxSize ${maxSize}`);
+  }
+  const out = Buffer.alloc(4 + payload.length);
+  out.writeUInt32BE(payload.length, 0);
+  payload.copy(out, 4);
+  return out;
+}
+
+// Validate a TypeRawData value and check that its encoded bytes fit at `offset` within a segment of `segLength` bytes.
+export function rawDataSegmentBytes(segLength: number, offset: number, bit: number, type: ParamType, valStr: string): Buffer {
+  const bytes = rawDataBytes(type, offset, bit, valStr);
+  if (!Number.isInteger(offset) || offset < 0 || offset + bytes.length > segLength) {
+    throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `TypeRawData parameter type ${type.id} at offset ${offset}: invalid offset for ${bytes.length} bytes in ${segLength}-byte segment`);
+  }
+  return bytes;
+}
+
 export function encode(img: Buffer, offset: number, bit: number, type: ParamType, valStr: string): boolean {
+  if (type.base === "RawData") {
+    const bytes = rawDataSegmentBytes(img.length, offset, bit, type, valStr);
+    bytes.copy(img, offset);
+    return true;
+  }
   if (!Number.isFinite(offset)) {
     if (type.base === "Time") {
       throw new ProductError("PARAM_TIME_UNSUPPORTED", `packed TypeTime parameter type ${type.id} (${type.timeUnit ?? "unknown unit"}) has non-finite offset ${offset}`);
@@ -466,6 +550,14 @@ function decode(img: Buffer, offset: number, bit: number, type: ParamType): stri
       return img[offset] === 0x00 && img[offset + 1] === 0xff && img[offset + 2] === 0xff ? "65535" : undefined;
     }
     return undefined;
+  }
+  if (type.base === "RawData") {
+    const maxSize = type.maxSize;
+    if (type.littleEndian || bit !== 0 || !validRawMaxSize(maxSize)) return undefined;
+    if (!Number.isInteger(offset) || offset < 0 || offset + 4 > img.length) return undefined;
+    const len = img.readUInt32BE(offset);
+    if (len > maxSize || offset + 4 + len > img.length) return undefined;
+    return img.subarray(offset + 4, offset + 4 + len).toString("base64");
   }
   if (type.base === "Float") {
     if (type.littleEndian) return undefined; // mirror encode's refusal

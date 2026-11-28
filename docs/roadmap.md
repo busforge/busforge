@@ -71,11 +71,15 @@ depends on is hardware-proven.
   value that fills its field or meets a non-zero `<Data>` byte) are refused until a capture shows them. The editor does not check a text against its field when it is saved: the
   refusal comes at the flash
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
-- **Raw-data parameters (`TypeRawData`).** An ETS download of a System B application with an active
-  `TypeRawData` parameter now shows its layout (4-byte big-endian byte length followed by the decoded
-  raw bytes), including for active `Access="None"` defaults; encoding `TypeRawData` in the image
-  builders is still open, and operations that would have to write one away from its default or from
-  what the device holds are refused (`PARAM_RAW_DATA_UNSUPPORTED`)
+- **Raw-data parameters (`TypeRawData`) beyond System B relative segments.** Active `TypeRawData`
+  parameters on System B relative segments (LSM 4, big-endian, bit offset 0) encode and read back as
+  a 4-byte big-endian byte length followed by the decoded raw payload bytes (writing only `4 + payload.length`
+  bytes, leaving trailing bytes up to `4 + MaxSize` untouched, as ETS 6.4.1 captures show). Still unproven
+  and refused (`PARAM_RAW_DATA_UNSUPPORTED` / `PARAM_BYTE_ORDER_UNSUPPORTED` / `PARAM_HIDDEN_UNSUPPORTED`):
+  unencoded writes (changed, away from default, or never-programmed) on System 7 / System 1 absolute
+  segments or non-LSM-4 segments, `CustomerAdjustable="true"` raw-data parameters on parameter/structural
+  flashes, `ParameterByteOrder="LittleEndian"`, non-zero bit offsets, and inactive (hidden) `TypeRawData`
+  defaults differing from the segment template
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
 - **Packed `TypeTime` units beyond ETS-proven cases.** 24-bit big-endian
   `PackedDaysHoursMinutesAndSeconds` (`0..86399` s) encodes and reads back as `[seconds, minutes, hours]`,

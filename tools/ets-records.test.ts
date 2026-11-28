@@ -24,37 +24,12 @@ import { corpusProjects, counted, countedMismatches, countMismatches, loadedImag
 // every distinct device configuration of the corpus projects.
 const TIMEOUT = 300_000;
 
-// Compact expansion helpers for multi-byte Busforge deviations pinned below, each sorted in canonical counted() order
-// so KNOWN_DEVIATIONS itself stays un-sorted and the canonical-order check still catches mis-ordered entries.
 const named = (k: string) => k.slice(k.indexOf(": ") + 2);
-const byNamed = (a: string, b: string) => (named(a) < named(b) ? -1 : named(a) > named(b) ? 1 : 0);
-const rawZeroDeviations = (name: string, app: string, obj: number, start: number, etsHex: string): string[] => {
-  const out: string[] = [];
-  for (let i = 0; i < etsHex.length; i += 2) {
-    const b = etsHex.slice(i, i + 2);
-    if (b !== "00") out.push(`${name}: ${app} object ${obj} at ${start + i / 2}: Busforge 00, ETS ${b} (1 project)`);
-  }
-  return out.sort(byNamed);
-};
-
-// Active TypeRawData parameter P-151 (Y_DA1_Kennlinien, 512 B base64 at offset 3123, Access="None") is skipped because
-// parseAppConfig leaves TypeRawData sizeInBit=0; ETS writes 4-byte BE length (00000200) + 512 bytes (516 B total).
-const SIEMENS_3031_P151_HEX =
-  "00000200000000100020003000400050006000700080009100a100b100c100d100e100f1010101110121013101410151016101710181019101a201b201c201d2" +
-  "01e201f2020202120222023202420252026202720282029202a302b302c302d302e302f3030303130323033303430353036303730383039303a303b403c403d4" +
-  "03e403f4040404140424043404440454046404740484049404a404b504c504d504e504f5050505150525053505450555056505750585059505a505b505c605d6" +
-  "05e605f6060606160626063606460656066606760686069606a606b606c606d706e706f7070707170727073707470757076707770787079707a707b707c707d7" +
-  "07e807f8080808180828083808480858086808780888089808a808b808c808d808e908f9090909190929093909490959096909790989099909a909b909c909d9" +
-  "09e909fa0a0a0a1a0a2a0a3a0a4a0a5a0a6a0a7a0a8a0a9a0aaa0aba0aca0ada0aea0afb0b0b0b1b0b2b0b3b0b4b0b5b0b6b0b7b0b8b0b9b0bab0bbb0bcb0bdb" +
-  "0beb0bfb0c0c0c1c0c2c0c3c0c4c0c5c0c6c0c7c0c8c0c9c0cac0cbc0ccc0cdc0cec0cfc0d0c0d1d0d2d0d3d0d4d0d5d0d6d0d7d0d8d0d9d0dad0dbd0dcd0ddd" +
-  "0ded0dfd0e0d0e1d0e2e0e3e0e4e0e5e0e6e0e7e0e8e0e9e0eae0ebe0ece0ede0eee0efe0f0e0f1e0f2f0f3f0f4f0f5f0f6f0f7f0f8f0f9f0faf0fbf0fcf0fdf" +
-  "0fef0fff";
 
 // Where ETS's record differs from Busforge's image. Each is named and explained in the corpus,
 // internal/ets-download-record-deviations.md; a difference not listed here fails, and so does a listed
 // one that is gone.
 const KNOWN_DEVIATIONS = [
-  ...rawZeroDeviations("siemens-3031-type-raw-data-unencoded", "M-0001_A-3031-22-F7F8-O000A", 4, 3123, SIEMENS_3031_P151_HEX),
   // ETS's record of the com-object table dates from a download when object 3 had no link, and was not
   // written again after the project linked it; ETS's own later download writes 0x4f for the linked object.
   "gvs-amma-object-3-record-older-than-its-link: M-0085_A-0072-30-69AA object 3 at 6: Busforge 4f, ETS 4b (1 project)",

@@ -12,7 +12,7 @@ import { ProductError } from "./errors.ts";
 // `base` is the parameter's value kind, needed to pick the right memory codec:
 // "Float" is a KNX 2-byte float (DPT 9), the integer write/read is wrong for it.
 // "BinaryValue" is a TypeRestriction whose enumerations each carry the bytes ETS writes.
-export type ParamBase = "Value" | "BinaryValue" | "Number" | "Float" | "Text" | "Time" | "IPAddress" | "Color" | "Other";
+export type ParamBase = "Value" | "BinaryValue" | "Number" | "Float" | "Text" | "Time" | "IPAddress" | "Color" | "RawData" | "Other";
 // littleEndian: the application declares <Options ParameterByteOrder="LittleEndian">; a multi-byte
 // value is then stored least significant byte first.
 // zeroTerminate: a Text type of an application that declares <Options TextParameterZeroTerminate="true">.
@@ -21,7 +21,8 @@ export type ParamBase = "Value" | "BinaryValue" | "Number" | "Float" | "Text" | 
 // binaryValues: for a BinaryValue type, each enumeration value's bytes (absent where an enumeration
 // declares none).
 // timeUnit: for a packed TypeTime (base "Time"), the ETS TypeTime@Unit (e.g. "PackedDaysHoursMinutesAndSeconds").
-export interface ParamType { id: string; base: ParamBase; sizeInBit: number; signed: boolean; littleEndian?: boolean; zeroTerminate?: boolean; textEncoding?: string; binaryValues?: Map<number, Buffer>; timeUnit?: string; }
+// maxSize: for a TypeRawData (base "RawData"), the declared TypeRawData@MaxSize (max payload bytes).
+export interface ParamType { id: string; base: ParamBase; sizeInBit: number; signed: boolean; littleEndian?: boolean; zeroTerminate?: boolean; textEncoding?: string; binaryValues?: Map<number, Buffer>; timeUnit?: string; maxSize?: number; }
 export interface Param { id: string; typeId: string; value?: string; codeSegment?: string; offset?: number; bitOffset: number; }
 export interface ParamRef { id: string; paramId: string; value?: string; }
 export interface Segment { id: string; lsm: number; size: number; data: Buffer; }
@@ -37,8 +38,8 @@ const hex = (s: string) => parseInt(s, 16);
 
 // Map the config layer's richer type to the image codec's base: Float = DPT codec, Value/Number =
 // integer, BinaryValue = the chosen enumeration's bytes, IPAddress = four octets, Text = its characters,
-// Color = a colour in the RGB space as three bytes, Time = a packed TypeTime unit; everything else is
-// not represented in the image.
+// Color = a colour in the RGB space as three bytes, Time = a packed TypeTime unit, RawData = 4-byte
+// big-endian length prefix + decoded payload bytes; everything else is not represented in the image.
 function imageBase(t: { base: CfgType["base"]; kind: string; colorSpace?: string; unit?: string }): ParamBase {
   // Plain TypeTime units (Seconds, Minutes, Hours, Milliseconds, ...) are stored by ETS as
   // plain unsigned integers, so project them to Number (hardware-verified on M-008E: 16-bit
@@ -54,6 +55,7 @@ function imageBase(t: { base: CfgType["base"]; kind: string; colorSpace?: string
     // TypeIPAddress is a 4-byte host address; the image codec encodes the dotted-quad
     // string as 4 big-endian bytes (see image.ts encode).
     case "IPAddress": return "IPAddress";
+    case "RawData": return "RawData";
     // Not represented in the parameter image. Spelled out rather than left to a `default`: a base
     // type added later must fail here loudly, not quietly become "Other" and be dropped from the
     // bytes the device is programmed with.
@@ -82,6 +84,7 @@ function paramType(app: AppConfig, t: CfgType): ParamType {
     ...(base === "Text" && app.textParameterEncoding !== undefined ? { textEncoding: app.textParameterEncoding.toLowerCase() } : {}),
     ...(base === "BinaryValue" ? { binaryValues: new Map(t.enums.flatMap((e) => (e.binary ? [[e.value, e.binary] as [number, Buffer]] : []))) } : {}),
     ...(base === "Time" && t.unit !== undefined ? { timeUnit: t.unit } : {}),
+    ...(base === "RawData" && t.maxSize !== undefined ? { maxSize: t.maxSize } : {}),
   };
 }
 

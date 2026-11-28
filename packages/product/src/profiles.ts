@@ -887,9 +887,9 @@ export interface ParamFlashCtx extends WriteGate {
   // The device has had no configuration of this project verified on it (it was placed, its product replaced,
   // or ETS never downloaded it), so what it holds is not what `baseParams` describes. The System B flash then
   // writes every byte it owns, also where the unit reads them all as the target, whatever the unit's stamps
-  // and the bytes it reads as FF included; the System B and System 7 flashes judge a colour and a calculation
-  // against the application's defaults, as a full download does, and refuse a raw-data parameter in use,
-  // whose bytes no image writes. Absent: the device holds `baseParams`.
+  // and the bytes it reads as FF included; the System B and System 7 flashes judge an unencoded colour and a
+  // calculation against the application's defaults, as a full download does, and refuse an unencoded raw-data
+  // parameter in use, whose bytes no image writes. Absent: the device holds `baseParams`.
   neverProgrammed?: boolean;
 }
 // Commissioning a device from nothing needs everything at once: the parameters AND the links,
@@ -1110,17 +1110,18 @@ function refuseSystem7UnknownFlags(baseline: () => BaselineObjects, ctx: FlagBas
   refuseUnknownDeviceFlags(comObjFlagsDiffering(observed, baseline(), ctx.comObjectOverrideBase, changed), observed);
 }
 
-// A parameter or structural flash whose change Busforge cannot encode: a colour parameter (refuseColorWrites), a
-// raw-data parameter (refuseRawDataWrites), or a changed parameter of a <ParameterCalculation>
+// A parameter or structural flash whose change Busforge cannot encode: a colour parameter (refuseColorWrites), an
+// unencoded raw-data parameter (refuseRawDataWrites), or a changed parameter of a <ParameterCalculation>
 // (refuseCalculationWrites); each configuration's module instances resolved as moduleAwareModel does. Each is judged
 // against the configuration the device was last programmed with. On a device never programmed from this project
-// (ParamFlashCtx.neverProgrammed) a colour and a calculation are judged against the defaults, as for a full
-// download, and every raw-data parameter in use is refused: the flash keeps its bytes as the device holds them.
-function refuseUnencodableChange(cfg: AppConfig, ctx: { params: Map<string, string>; baseParams: Map<string, string>; moduleInstances?: ModuleInstance[]; neverProgrammed?: boolean }, rgbWritten: boolean): void {
+// (ParamFlashCtx.neverProgrammed) an unencoded colour and a calculation are judged against the defaults, as for a
+// full download, and every unencoded raw-data parameter in use is refused: the flash keeps its bytes as the device
+// holds them.
+function refuseUnencodableChange(cfg: AppConfig, ctx: { params: Map<string, string>; baseParams: Map<string, string>; moduleInstances?: ModuleInstance[]; neverProgrammed?: boolean }, relativeWritten: boolean): void {
   const at = (values: Map<string, string>) => moduleAwareModel(cfg, values, ctx.moduleInstances ?? []).instances;
   const instances = at(ctx.params), base = ctx.neverProgrammed ? undefined : { values: ctx.baseParams, instances: at(ctx.baseParams) };
-  refuseColorWrites(cfg, ctx.params, instances, rgbWritten, base);
-  refuseRawDataWrites(cfg, ctx.params, instances, base ?? "unknown");
+  refuseColorWrites(cfg, ctx.params, instances, relativeWritten, base);
+  refuseRawDataWrites(cfg, ctx.params, instances, relativeWritten, base ?? "unknown");
   refuseCalculationWrites(cfg, ctx.params, instances, base);
 }
 
@@ -1364,7 +1365,7 @@ export class SystemBProfile extends DeviceProfile {
     }
 
     refuseColorWrites(cfg, ctx.params, instances, true);
-    refuseRawDataWrites(cfg, ctx.params, instances);
+    refuseRawDataWrites(cfg, ctx.params, instances, true);
     refuseCalculationWrites(cfg, ctx.params, instances);
     // In the full form the download owns the whole segment: every byte we do not derive is the
     // allocation's fill (filled allocation) or the segment's <Data> it writes (unfilled). The partial form
@@ -2455,7 +2456,7 @@ export class System7Profile extends DeviceProfile {
     refuseKnxIpSettings(cfg, ctx.knxIp);
     const instances = cfg.hasModules ? (ctx.moduleInstances?.length ? ctx.moduleInstances : resolveModuleInstances(cfg, ctx.params)) : [];
     refuseColorWrites(cfg, ctx.params, instances, false);
-    refuseRawDataWrites(cfg, ctx.params, instances);
+    refuseRawDataWrites(cfg, ctx.params, instances, false);
     refuseCalculationWrites(cfg, ctx.params, instances);
     const view = buildDeviceConfig(cfg, ctx.params, undefined, instances);
     if (!ctx.moduleInstances?.length) refuseUnreachedInstances(cfg, view, instances);
@@ -2686,7 +2687,7 @@ export class System1Profile extends DeviceProfile {
     if (!knxIp) {
       throw new ProductError("SYSTEM1_KNXIP_MISSING", "the project holds no KNXnet/IP settings for this device (IP configuration, additional addresses), which this download writes; re-import the .knxproj");
     }
-    refuseRawDataWrites(cfg, params, []);
+    refuseRawDataWrites(cfg, params, [], false);
     refuseCalculationWrites(cfg, params, []);
     return planSystem1Download(cfg, params, knxIp, heldName);
   }

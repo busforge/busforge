@@ -480,7 +480,7 @@ export function buildDeviceView(state: AppState, projectId: string, deviceId: st
 // Parameter refs a flash can never write, among the device's STORED overrides (the rows
 // resetParamBase would adopt): memory-backed params whose type base the image codec does
 // not represent (a colour outside the RGB space, other; imageWritableType mirrors encode()). A text,
-// colour or packed-time param whose write is refused is not here: the flash that would write it is refused, so nothing is adopted.
+// colour, packed-time or raw-data param whose write is refused is not here: the flash that would write it is refused, so nothing is adopted.
 // Resolved on the flat application model, not the visibility-filtered view, so a
 // currently-hidden param is covered too. A ref we cannot resolve at all is kept
 // conservatively: we cannot prove the flash wrote it. Memory-less params are NOT kept:
