@@ -1188,6 +1188,21 @@ HA_TOKEN=... BUSFORGE_CORPUS=... bun run tools/ets-driver.ts batch <catalogue-li
     or brought back after a failure, or an ETS running in compatibility mode (`ETS6C.exe`): the batch pauses, writes why, and ends with exit code 3; the row
     has no result and runs again on resume. The login is never worked around.
   - Anything else is the row's own failure: `driver-failed`.
+- **Cascade circuit breaker** (`stepCascade`, `tools/ets-batch.ts`): `runBatch` counts consecutive
+  `driver-failed` rows within one run and pauses early (exit code 3, writing the pause reason and
+  affected application ids to both `batch.log` and the tripping row's `batch-result.json`) after 3
+  consecutive `driver-failed` rows with the same normalized driver failure (taken from the final
+  `driver-failed` attempt before any simulator-refusal note, with line-1.1 individual addresses, KNX
+  ids and absolute paths normalized out) or 5 consecutive `driver-failed` rows of any kind without
+  ETS progress. Any ETS-driven `completed`, `ets-failed`, `sim-refused` or `driver-refused` row
+  counts as progress and resets the counters; offline refusals that returned before touching ETS
+  (local `ProductStore` pre-check or non-PEI second programs) are neutral so they neither trip the
+  breaker nor mask a wedged ETS. Because adjacent rows in the sorted catalogue list can belong to the
+  same manufacturer or application family, a family-wide driver failure also pauses the run rather
+  than risking an unattended cascade. Unlike a single-row pause above, every row in the failing
+  streak already wrote its `driver-failed` `batch-result.json`: plain resume starts with fresh
+  counters at the next unfinished row, while `--rerun <application>` or `--rerun-failed` reruns the
+  failed rows once the cause is fixed.
 - **Second programs.** ETS downloads a hardware's PEI program with its application; such a row is driven
   (where the unit has no place for the PEI program's segment, it refuses it). A second program that is
   no PEI program ends `driver-refused` before the row runs.

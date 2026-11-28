@@ -43,6 +43,10 @@ export interface RowResult {
   unit?: string;
   // A full-resolution screenshot of the refusal or failure, a file of the row's directory.
   screenshot?: string;
+  // True when the row ended locally before touching ETS (offline ProductStore pre-check or non-PEI second program).
+  offline?: true;
+  // Set on the row that tripped the batch's cascade circuit breaker: why the batch paused after it.
+  paused?: string;
 }
 
 // ---- which rows ----
@@ -190,12 +194,106 @@ export function classifyFailure(why: string): FailureClass {
   return { kind: "row", why };
 }
 
+// ---- cascade circuit breaker ----
+
+// Consecutive driver-failed rows without intervening ETS progress that pause an unattended batch early:
+// 3 rows failing with the same normalized driver message, or 5 rows failing for any driver reason in a row.
+export const CASCADE_SAME_LIMIT = 3;
+export const CASCADE_ANY_LIMIT = 5;
+
+const LOG_REASON_LIMIT = 300;
+export const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
+
+// Per-run streak state (never persisted across resumes: each runBatch invocation starts at INITIAL_CASCADE).
+export interface CascadeState {
+  consecutiveFailed: number;
+  consecutiveSame: number;
+  lastSignature?: string;
+  applications: string[];
+}
+
+export interface CascadeTrip {
+  kind: "same" | "any";
+  count: number;
+  signature: string;
+  applications: string[];
+  why: string;
+}
+
+export const INITIAL_CASCADE: CascadeState = { consecutiveFailed: 0, consecutiveSame: 0, applications: [] };
+
+// Normalize transient per-row details out of a driver-failed message so a cascade across consecutive rows (different
+// line-1.1 individual addresses, KNX ids, or absolute row paths) maps to the same failure signature.
+export function normalizeFailureWhy(why: string | undefined): string {
+  const collapsed = oneLine(why ?? "");
+  if (!collapsed) return "(no reason)";
+  return collapsed
+    // Quoted Windows or Unix absolute paths (may contain spaces or parentheses), leaving URLs (://) alone.
+    .replace(/"(?:[A-Za-z]:\\|\/(?!\/))[^"\r\n]+"/g, '"<path>"')
+    .replace(/'(?:[A-Za-z]:\\|\/(?!\/))[^'\r\n]+'/g, "'<path>'")
+    // Unquoted Windows or Unix absolute paths, leaving URLs (://) and relative slash tokens (0/78, TB/U1) alone.
+    .replace(/(?:^|(?<=[\s(:=]))[A-Za-z]:\\[^\s"',;:()[\]{}]+/g, "<path>")
+    .replace(/(?:^|(?<=[\s(:=]))\/(?!\/)[^\s"',;:()[\]{}]+/g, "<path>")
+    // KNX application ids, other manufacturer-prefixed KNX ids (hardware/product refs, which may contain dots,
+    // non-hex order tokens, and -O/_HP suffixes), and standalone manufacturer ids.
+    .replace(/\bM-[0-9A-F]{4}_A-[0-9A-F]{4}-[0-9A-F]{2}-[0-9A-F]{4}(?:-O[0-9A-F]+)?(?:_[A-Z0-9-]+)*\b/g, "<app>")
+    .replace(/\bM-[0-9A-F]{4}_[A-Z]-[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\b/g, "<id>")
+    .replace(/\bM-[0-9A-F]{4}\b/g, "<mfr>")
+    // Line-1.1 KNX individual addresses (all batch rows place devices on line 1.1), leaving 2-part line labels
+    // ("line 1.1"), IPv4 addresses, URL path segments (/plugin/1.1.101), and version strings (version 1.1.21, 6.4.1, 1.2.3) alone.
+    .replace(/(?<!\b(?:version|ver\.?|rev\.?|build|release|ets)[:\s]+)(?<![./\w-])1\.1\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!(?:\.\w|[/\w-]))/gi, "<ia>");
+}
+
+// Pure transition of the batch cascade circuit breaker after one finished row. Any ETS-driven outcome other than
+// driver-failed (completed, ets-failed, sim-refused, driver-refused) counts as progress and resets the counters.
+// Offline refusals (which never touched ETS) are neutral: they neither trip the breaker nor mask a wedged ETS.
+export function stepCascade(
+  state: CascadeState,
+  row: { kind: RowKind; why?: string; application?: string; attempts?: readonly Attempt[]; offline?: boolean },
+): { state: CascadeState; trip: CascadeTrip | null } {
+  switch (row.kind) {
+    case "completed":
+    case "ets-failed":
+    case "sim-refused":
+    case "driver-refused":
+      return { state: row.offline ? state : INITIAL_CASCADE, trip: null };
+    case "driver-failed": {
+      // Use the final driver-failed attempt's own message where present, so varying simulator-refusal notes appended
+      // to RowResult.why by batchRow do not hide identical driver failures across consecutive rows.
+      const last = row.attempts?.at(-1);
+      const rawWhy = last?.kind === "driver-failed" && last.why !== undefined ? last.why : row.why;
+      const signature = normalizeFailureWhy(rawWhy);
+      const consecutiveFailed = state.consecutiveFailed + 1;
+      const consecutiveSame = state.lastSignature === signature ? state.consecutiveSame + 1 : 1;
+      const applications = row.application ? [...state.applications, row.application] : [...state.applications];
+      const next: CascadeState = { consecutiveFailed, consecutiveSame, lastSignature: signature, applications };
+      const shown = signature.slice(0, LOG_REASON_LIMIT);
+      if (consecutiveSame >= CASCADE_SAME_LIMIT) {
+        const affected = applications.slice(-consecutiveSame);
+        const list = affected.length ? ` (${affected.join(", ")})` : "";
+        return {
+          state: next,
+          trip: { kind: "same", count: consecutiveSame, signature, applications: affected, why: `${consecutiveSame} consecutive driver-failed rows with the same failure${list}: ${shown}` },
+        };
+      }
+      if (consecutiveFailed >= CASCADE_ANY_LIMIT) {
+        const list = applications.length ? ` (${applications.join(", ")})` : "";
+        return {
+          state: next,
+          trip: { kind: "any", count: consecutiveFailed, signature, applications, why: `${consecutiveFailed} consecutive driver-failed rows without progress${list} (last: ${shown})` },
+        };
+      }
+      return { state: next, trip: null };
+    }
+  }
+}
+
 // ---- the batch's log ----
 
 const minutes = (m: number) => `${m.toFixed(1)} min`;
 export const logLine = (at: Date, text: string) => `${at.toISOString()} ${text}\n`;
 export const rowLine = (n: number, total: number, r: RowResult) =>
-  `row ${n}/${total} ${r.application} ${r.manufacturer} ${r.mask}: ${r.kind} ${minutes(r.minutes)}${r.attempts.length > 1 ? ` (${r.attempts.length} attempts)` : ""}${r.why ? `: ${r.why.replace(/\s+/g, " ").slice(0, 300)}` : ""}`;
+  `row ${n}/${total} ${r.application} ${r.manufacturer} ${r.mask}: ${r.kind} ${minutes(r.minutes)}${r.attempts.length > 1 ? ` (${r.attempts.length} attempts)` : ""}${r.why ? `: ${oneLine(r.why).slice(0, LOG_REASON_LIMIT)}` : ""}`;
 export const heartbeatLine = (n: number, total: number, application: string, step: string, rowMinutes: number) =>
   `heartbeat row ${n}/${total} ${application} at "${step}" for ${minutes(rowMinutes)}`;
 

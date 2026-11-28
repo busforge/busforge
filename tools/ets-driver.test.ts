@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { catalogueXml } from "./corpus.ts";
 import { corpusDescribe } from "./corpus-test.ts";
-import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
+import { BATCH_LOG, CATALOGUE_LIST_FORMAT, readResult, RESULT_FORMAT, rowDirOf, type RowKind, type RowResult } from "./ets-batch.ts";
+import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
 import { tempDir } from "./test-temp.ts";
 
 test("a catalogue batch halves after a refusal and grows from the last size that loaded", () => {
@@ -368,6 +369,146 @@ test("batchOptions validates --product-store and parses --no-precheck", () => {
   expect(() => batchOptions(["list.json", "--out", "/tmp/out", "--product-store", ""])).toThrow("is not an existing directory");
   expect(() => batchOptions(["list.json", "--out", "/tmp/out", "--product-store", join(store, "missing")])).toThrow("is not an existing directory");
   expect(() => batchOptions(["list.json", "--out", "/tmp/out", "--product-store", regularFile])).toThrow("is not an existing directory");
+});
+
+test("runBatch pauses with exit code 3 on a driver-failed cascade, records the reason in batch.log and batch-result.json, and resets state on resume", async () => {
+  const root = tempDir("ets-batch-cascade-");
+  const apps = [
+    "M-0001_A-0001-11-AAAA",
+    "M-0002_A-0002-11-BBBB",
+    "M-0003_A-0003-11-CCCC",
+    "M-0004_A-0004-11-DDDD",
+    "M-0005_A-0005-11-EEEE",
+    "M-0006_A-0006-11-FFFF",
+  ];
+  const listFile = join(root, "list.json");
+  writeFileSync(listFile, JSON.stringify({
+    format: CATALOGUE_LIST_FORMAT,
+    rows: apps.map((application) => ({
+      application,
+      manufacturer: application.slice(0, 6),
+      manufacturerName: application.slice(0, 6),
+      mask: "07B0",
+      version: "1.1",
+      name: application,
+      orderNumber: `ON ${application}`,
+      orderNumbers: [`ON ${application}`],
+      catalogueEntries: 1,
+    })),
+  }));
+  const makeResult = (out: string, application: string, kind: RowKind, why?: string, extra: Partial<RowResult> = {}): RowResult => {
+    mkdirSync(rowDirOf(out, application), { recursive: true });
+    return {
+      format: RESULT_FORMAT,
+      application,
+      manufacturer: application.slice(0, 6),
+      mask: "07B0",
+      orderNumber: `ON ${application}`,
+      kind,
+      ...(why === undefined ? {} : { why }),
+      minutes: 1.0,
+      startedAt: "2026-11-28T12:00:00.000Z",
+      endedAt: "2026-11-28T12:01:00.000Z",
+      attempts: [{ kind, ...(why === undefined ? {} : { why }), minutes: 1.0 }],
+      ...extra,
+    };
+  };
+
+  // 1. 3 consecutive identical normalized driver-failed rows pause at row 3 without burning rows 4..6.
+  const out = join(root, "run1");
+  const ran1: string[] = [];
+  const opts = batchOptions([listFile, "--out", out]);
+  const code1 = await runBatch(opts, {
+    checkAwake: async () => {},
+    installSignals: false,
+    runOne: async (row) => {
+      ran1.push(row.application);
+      const ia = `1.1.${20 + ran1.length}`;
+      return makeResult(out, row.application, "driver-failed", `ETS did not start the application download of ${ia} within 30 s of its shortcut`);
+    },
+  });
+  const expectedPause1 = `3 consecutive driver-failed rows with the same failure (${apps.slice(0, 3).join(", ")}): ETS did not start the application download of <ia> within 30 s of its shortcut`;
+  expect(code1).toBe(3);
+  expect(ran1).toEqual(apps.slice(0, 3));
+  expect(readResult(rowDirOf(out, apps[0]))?.paused).toBeUndefined();
+  expect(readResult(rowDirOf(out, apps[1]))?.paused).toBeUndefined();
+  expect(readResult(rowDirOf(out, apps[2]))).toMatchObject({ kind: "driver-failed", paused: expectedPause1 });
+  expect(readResult(rowDirOf(out, apps[3]))).toBeNull();
+  const log1 = readFileSync(join(out, BATCH_LOG), "utf8");
+  expect(log1).toContain(`paused at row 3/6 ${apps[2]} (cascade): ${expectedPause1}`);
+
+  // 2. Resuming the paused batch starts with a fresh breaker: row 4 failing once with the same error does not trip,
+  //    and row 5 driver-refused + row 6 completed finish the batch with exit code 0.
+  const ran2: string[] = [];
+  const code2 = await runBatch(opts, {
+    checkAwake: async () => {},
+    installSignals: false,
+    runOne: async (row) => {
+      ran2.push(row.application);
+      if (row.application === apps[3]) {
+        return makeResult(out, row.application, "driver-failed", "ETS did not start the application download of 1.1.24 within 30 s of its shortcut");
+      }
+      if (row.application === apps[4]) {
+        return makeResult(out, row.application, "driver-refused", "the product's plug-ins need ETS's compatibility mode");
+      }
+      return makeResult(out, row.application, "completed");
+    },
+  });
+  expect(code2).toBe(0);
+  expect(ran2).toEqual(apps.slice(3));
+  expect(readResult(rowDirOf(out, apps[3]))?.paused).toBeUndefined();
+
+  // 3. --rerun-failed reruns the 4 driver-failed rows cleanly from a fresh breaker state.
+  const ranRerun: string[] = [];
+  const codeRerun = await runBatch(batchOptions([listFile, "--out", out, "--rerun-failed"]), {
+    checkAwake: async () => {},
+    installSignals: false,
+    runOne: async (row) => {
+      ranRerun.push(row.application);
+      return makeResult(out, row.application, "completed");
+    },
+  });
+  expect(codeRerun).toBe(0);
+  expect(ranRerun).toEqual(apps.slice(0, 4));
+  expect(readResult(rowDirOf(out, apps[2]))).toMatchObject({ kind: "completed" });
+  expect(readResult(rowDirOf(out, apps[2]))?.paused).toBeUndefined();
+
+  // 4. An offline sim-refused row between driver-failed rows does not reset the ETS failure streak.
+  const outOffline = join(root, "run-offline");
+  const ranOffline: string[] = [];
+  const codeOffline = await runBatch(batchOptions([listFile, "--out", outOffline]), {
+    checkAwake: async () => {},
+    installSignals: false,
+    runOne: async (row) => {
+      ranOffline.push(row.application);
+      if (row.application === apps[1]) {
+        return makeResult(outOffline, row.application, "sim-refused", "no donor for MV-0705", { offline: true });
+      }
+      return makeResult(outOffline, row.application, "driver-failed", "the device list of line 1.1 shows no header");
+    },
+  });
+  expect(codeOffline).toBe(3);
+  expect(ranOffline).toEqual(apps.slice(0, 4));
+  expect(readResult(rowDirOf(outOffline, apps[3]))?.paused)
+    .toBe(`3 consecutive driver-failed rows with the same failure (${apps[0]}, ${apps[2]}, ${apps[3]}): the device list of line 1.1 shows no header`);
+
+  // 5. 5 consecutive varying driver-failed rows pause at row 5 without running row 6.
+  const outAny = join(root, "run-any");
+  const ranAny: string[] = [];
+  const codeAny = await runBatch(batchOptions([listFile, "--out", outAny]), {
+    checkAwake: async () => {},
+    installSignals: false,
+    runOne: async (row) => {
+      ranAny.push(row.application);
+      return makeResult(outAny, row.application, "driver-failed", `distinct failure #${ranAny.length}`);
+    },
+  });
+  const expectedPauseAny = `5 consecutive driver-failed rows without progress (${apps.slice(0, 5).join(", ")}) (last: distinct failure #5)`;
+  expect(codeAny).toBe(3);
+  expect(ranAny).toEqual(apps.slice(0, 5));
+  expect(readResult(rowDirOf(outAny, apps[4]))?.paused).toBe(expectedPauseAny);
+  expect(readResult(rowDirOf(outAny, apps[5]))).toBeNull();
+  expect(readFileSync(join(outAny, BATCH_LOG), "utf8")).toContain(`paused at row 5/6 ${apps[4]} (cascade): ${expectedPauseAny}`);
 });
 
 corpusDescribe("offline donor pre-check for batch rows", () => {
