@@ -87,9 +87,6 @@ depends on is hardware-proven.
   parameter defaults into the image (overriding non-zero `<Data>` bytes where the default is `0` or
   writing non-zero defaults over `0x00`), whereas Busforge currently skips inactive `Access="None"`
   parameters.
-- **`<choose>` tests on unplaced `Access="None"` memory parameters.** ETS skips `<choose>` tests on
-  unplaced `Access="None"` memory-backed parameters, whereas Busforge currently evaluates them as
-  visible defaults and can activate communication objects ETS leaves disabled.
 - **`InitialValue` forms ETS's captures do not show.** A device placed in Busforge, or given another
   product, starts a text parameter at its `Parameter`'s translated `InitialValue`; an untranslated one,
   one on a `ParameterRef`, beside a ref's own `Value`, on another type or in a module definition refuses the

@@ -89,11 +89,12 @@ The `default` branch belongs to a controlling ParameterRef that is itself placed
 on a ref nothing places takes no default branch. Furthermore, when the tested ParameterRef itself is
 not placed, does not head a reached block, and (with no sibling ParameterRef of its parameter placed)
 holds no stored or assigned value, neither a union member (any `Access`) nor a non-property parameter
-with effective `Access` other than `"None"` matches any `<when test="...">` branch, even when a
-sibling ParameterRef is placed or ETS still writes its memory default into the parameter segment.
-Where no ETS download shows the default branch (an `Access="None"` ref, or a parameter with memory
-that only heads a block), both readings are built and a configuration they image differently is
-refused ([findings.md](findings.md#11-a-choose-on-a-parameterref-nothing-places-takes-no-default-branch)).
+that is either memory-backed (any `Access`) or memoryless with effective `Access` other than `"None"`
+matches any `<when test="...">` branch, even when a sibling ParameterRef is placed or ETS still writes
+its memory default into the parameter segment. Where no ETS download shows the default branch (an
+`Access="None"` ref, or a parameter with memory that only heads a block), both readings are built and
+a configuration they image differently is refused
+([findings.md](findings.md#11-a-choose-on-a-parameterref-nothing-places-takes-no-default-branch)).
 
 `buildDeviceConfig` (`packages/product/src/config.ts`) walks the Dynamic tree with the
 current values and collects `imageValues`: the effective value of every parameter reached in

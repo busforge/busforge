@@ -76,20 +76,22 @@ export function defaultBranchOf(app: AppConfig, defRefId: string, placed: boolea
 //   Forced/Delay/Counter members placed no object in ETS; M-0001_A-20DF-22-4073-O000A and
 //   M-00A0_A-20DF-12-AEEA-O000A: unplaced ReadWrite UP-84_R-91 skips <when test="0"> even while
 //   sibling UP-84_R-229 with Access="None" is placed).
-// - Non-union, non-property parameters with effective Access != "None" (`ref.access ?? p.access`)
-//   likewise match no <choose> test when the tested ref is unplaced and unstored, even when a
-//   sibling ref is placed or ETS still writes a memory-backed parameter's default into the
-//   parameter segment (Theben M-0048_A-0103-11-72A2: memoryless Access="Read" P-68 Value="1";
-//   I.Trust 1ITRGV_100 M-02AA_A-0081-10-72A7-O0085: memory-backed P-37 offset 68 Value="1" and
-//   P-184 offset 468 Value="1" written as 0x10 and 0x11 in RelMemory(4) while com-objects #164 and
-//   #220 stay 00 00; M-021E_A-0016-11-6EC4: unplaced memory-backed and memoryless editable
-//   parameters with Value="0"/"1"/"2" leave 14 objects 00 00; M-0001_A-20DE-22-6369-O000A and
+// - Non-property parameters — either memory-backed (any Access, including Access="None") or
+//   memoryless with effective Access != "None" (`ref.access ?? p.access`) — likewise match no
+//   <choose> test when the tested ref is unplaced and unstored, even when a sibling ref is placed
+//   or ETS still writes a memory-backed parameter's default into the parameter segment (Theben
+//   M-0048_A-0103-11-72A2: memoryless Access="Read" P-68 Value="1"; I.Trust 1ITRGV_100
+//   M-02AA_A-0081-10-72A7-O0085: memory-backed P-37 offset 68 Value="1" and P-184 offset 468
+//   Value="1" written as 0x10 and 0x11 in RelMemory(4) while com-objects #164 and #220 stay 00 00;
+//   M-021E_A-0016-11-6EC4: unplaced memory-backed and memoryless editable parameters with
+//   Value="0"/"1"/"2" leave 14 objects 00 00; M-0001_A-20DE-22-6369-O000A and
 //   M-00A0_A-20DE-12-560D-O000A: unplaced ReadWrite MD-3_P-68_R-108 skips <when test="0"> even
 //   while sibling MD-3_P-68_R-107 with Access="Read" is placed, leaving all five gated parameters
-//   at mask 0x00 in ETS's LoadedImage).
-// Unplaced Access="None" Merkers (no <Memory>, no <Property>) still read as 0, and unplaced
-// non-Access="None" property-backed or Access="None" memory-backed parameters keep their default
-// until a capture shows otherwise.
+//   at mask 0x00 in ETS's LoadedImage; Gewiss M-0019_A-000C-11-DE9F-O00FC: unplaced Access="None"
+//   memory-backed P-51_R-51 offset 343 Value="0" skips <when test="!=255">, leaving com-object #4
+//   O-4_R-4 disabled at 0x00).
+// Unplaced Access="None" Merkers (no <Memory>) still read as 0, and unplaced non-Access="None"
+// property-backed parameters keep their default until a capture shows otherwise.
 export function chooseSkipsTests(
   app: AppConfig,
   defRefId: string,
@@ -101,7 +103,7 @@ export function chooseSkipsTests(
   const ref = app.refs.get(defRefId);
   const p = ref ? app.params.get(ref.paramId) : undefined;
   if (!p) return false;
-  return !!p.union || (!p.onProperty && (ref!.access ?? p.access) !== "None");
+  return !!p.union || (!p.onProperty && (p.hasMemory || (ref!.access ?? p.access) !== "None"));
 }
 
 export const unsettledDefaultRefusal = (chooses: string[] | undefined) => new ProductError("CHOOSE_DEFAULT_UNSETTLED",
@@ -234,8 +236,9 @@ export function resolveParamValue(
 // ETS evaluates EVERY matching <when> of a <choose>, not just the first (Theben RMG 8 S:
 // overlapping whens place both contact-type and union bits). The default branch fires only
 // when no non-default test matches, governed by defaultBranchOf. Unplaced/unstored union
-// members and non-property parameters with effective Access != "None" skip their tests
-// (chooseSkipsTests), while still validating every test token so unsupported syntax refuses.
+// members and non-property parameters (memory-backed of any Access, or memoryless with
+// effective Access != "None") skip their tests (chooseSkipsTests), while still validating every
+// test token so unsupported syntax refuses.
 export function selectChooseWhens(
   ctx: ChooseContext,
   defParamRefId: string,

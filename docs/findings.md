@@ -559,8 +559,8 @@ the channel's other parameters at their defaults, and the one that switches it o
 segment's `<Data>` back for the hidden parameters (`tools/etsdiff.test.ts`, "structural flash
 switching channel C14").
 Only a parameter none of whose refs is placed reads a stored value on an unplaced ref (for a choose,
-a union or non-property parameter with effective `Access` other than `"None"` reads only a value on
-the tested `ParameterRef` itself, §11).
+a union member or a non-property parameter that is either memory-backed or has effective `Access`
+other than `"None"` reads only a value on the tested `ParameterRef` itself, §11).
 A placed ref with nothing stored keeps its own default, because applications select an internal
 parameter's value by which ref an active branch places; when several refs with different defaults
 are placed, each keeps its own, since which one ETS would use is unknown. Which refs are placed is
@@ -598,8 +598,9 @@ parameter (`P-1264_R-1570`) take the branches their tests match, as ETS's downlo
 When the tested `ParameterRef` itself is not placed, does not head a reached block, and holds no stored
 or assigned value, ETS matches none of its `<when test="...">` branches either (neither non-zero nor
 `0`), **even if a sibling `ParameterRef` of the same `Parameter` is placed or carries a value**, for
-**all union members** (any `Access`) and for **non-property parameters with effective `Access` other
-than `"None"`** (`ParameterRef/@Access`, else `Parameter/@Access`):
+**all union members** (any `Access`) and for **non-property parameters** that are either
+**memory-backed** (any `Access`, including `Access="None"`) or **memoryless with effective `Access`
+other than `"None"`** (`ParameterRef/@Access`, else `Parameter/@Access`):
 
 - **Unions** overlay several parameters on the same bytes; only the placed ref of an active member is
   meaningful. On the GVS AMMA, tests of `0` on unplaced Forced/Delay/Counter union members activate
@@ -617,15 +618,19 @@ than `"None"`** (`ParameterRef/@Access`, else `Parameter/@Access`):
   `<choose ParamRefId="..._MD-3_P-68_R-108"><when test="0">`, leaving all five gated `Access="None"`
   memory-backed parameters (`MD-3_P-91`, `P-92`, `P-93`, `P-97`, `P-100`) unwritten (`mask=0x00` in
   ETS's `LoadedImage`).
-- **Plain memory-backed parameters**: on the I.Trust 1ITRGV_100 (`M-02AA_A-0081-10-72A7-O0085`), `P-37`
-  (offset 68, `Value="1"`) and `P-184` (offset 468, `Value="1"`) are unplaced at defaults; ETS still
-  writes their defaults into the parameter segment (`0x10` at 68, `0x11` at 468, under `MinEtsVersion`
-  5.0 with no `DownloadInvisibleParameters`), yet does not match `<when test="1">` in `<choose>`,
-  leaving com-objects 164 and 220 at `00 00`. On `M-021E_A-0016-11-6EC4`, unplaced memory-backed
-  parameters with `Value="0"` or `"1"` likewise leave all of their gated com-objects at `00 00` while
-  ETS writes their memory defaults. On the Jung 400021SE (`M-0004_A-7072-21-99A7-O000A`, §9), `P-505`
-  pairs separate chooses on `R-107` and `R-1`, so skipping the unplaced ref prevents a second copy of
-  its warning separator when the placed ref is edited.
+- **Plain memory-backed parameters** (any `Access`): on the I.Trust 1ITRGV_100
+  (`M-02AA_A-0081-10-72A7-O0085`), `P-37` (offset 68, `Value="1"`) and `P-184` (offset 468,
+  `Value="1"`) are unplaced at defaults; ETS still writes their defaults into the parameter segment
+  (`0x10` at 68, `0x11` at 468, under `MinEtsVersion` 5.0 with no `DownloadInvisibleParameters`), yet
+  does not match `<when test="1">` in `<choose>`, leaving com-objects 164 and 220 at `00 00`. On
+  `M-021E_A-0016-11-6EC4`, unplaced memory-backed parameters with `Value="0"` or `"1"` likewise leave
+  all of their gated com-objects at `00 00` while ETS writes their memory defaults. On the Jung
+  400021SE (`M-0004_A-7072-21-99A7-O000A`, §9), `P-505` pairs separate chooses on `R-107` and `R-1`,
+  so skipping the unplaced ref prevents a second copy of its warning separator when the placed ref is
+  edited. The same holds for `Access="None"` memory-backed parameters: on Gewiss
+  `M-0019_A-000C-11-DE9F-O00FC`, `P-51_R-51` (`Access="None"`, offset 343, `Value="0"`) is unplaced at
+  defaults and ETS skips `<choose ParamRefId="..._P-51_R-51"><when test="!=255">`, leaving com-object 4
+  (`O-4_R-4`) disabled (`00 00`).
 
 An active `<Assign>` targeting the tested `ParameterRef` still counts when no sibling ref of its
 parameter is placed (shown on OpenKNX and `M-00B6_A-4537-03-9C38`; no capture shows an `<Assign>`
@@ -635,9 +640,7 @@ placed, a stored value on an unplaced ref is a leftover from an earlier configur
 not activate its `<choose>`); the captures show only the unstored case for those, so that stored-value
 half is an assumption. Unplaced `Access="None"` parameters without `<Memory>` (Merkers) still read as
 `0`. For unplaced non-`Access="None"` property-backed parameters Busforge keeps their default until an
-ETS download shows otherwise; for unplaced `Access="None"` memory-backed parameters an ETS download of
-`M-0019_A-000C-11-DE9F-O00FC` now shows ETS skipping `<choose>` tests (leaving the gated com-object
-disabled), whereas Busforge still evaluates them (open gap in [roadmap.md](roadmap.md)).
+ETS download shows otherwise.
 
 A page parameter that a choose tests heads a reached `ParameterBlock` (its `ParamRefId`) on every product
 the captures show (`TypeNone`, no value: Gira Tastsensor 3, Theben Meteodata 140 S, ABB US/U 4.2), and

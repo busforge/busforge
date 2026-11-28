@@ -954,7 +954,10 @@ describe("unplaced memory-backed and editable memoryless parameters in <choose>"
   // once the tested ref itself is placed, heads a reached block, is targeted by an active <Assign>,
   // or holds a stored value (assumption for unplaced plain/union parameters), its choose matches;
   // placing, assigning, or storing on a sibling ref does not activate an unplaced ref's choose.
-  // Effective access (ref.access ?? param.access) governs whether a ref is Access="None".
+  // Effective access (ref.access ?? param.access) distinguishes memoryless Access="None" Merkers
+  // (which still read as 0 when unplaced) from non-property memoryless Access!="None" parameters
+  // (which skip); memory-backed parameters skip their <choose> tests when unplaced regardless of
+  // Access (both param-level and ref-level Access="None", e.g. M-0019_A-000C-11-DE9F-O00FC P-51_R-51).
   const xml = `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/23"><ManufacturerData><Manufacturer RefId="M-TEST"><ApplicationPrograms>
 <ApplicationProgram Id="M-TEST_A-45" ApplicationNumber="45" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" Name="Unplaced Memory Choose" DefaultLanguage="en-US">
@@ -1033,12 +1036,13 @@ describe("unplaced memory-backed and editable memoryless parameters in <choose>"
 </ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
   const unplacedApp = parseAppConfig(xml);
 
-  test("unplaced memory-backed and editable memoryless parameters match neither test=1 nor test=0; ref-level Access=None and block headings still evaluate; memory defaults still write", () => {
+  test("unplaced memory-backed (including ref-level Access=None) and editable memoryless parameters match neither test=1 nor test=0; block headings still evaluate; memory defaults still write", () => {
     const v = buildDeviceConfig(unplacedApp, new Map());
-    // O-1..O-4 (unplaced P-M1, P-M0, P-ED) and O-6 (Parameter Access=None overridden by ref Access=ReadWrite) stay off;
-    // O-5 (ref Access=None on memory-backed P-REFNONE) and O-7 (block-heading P-HEAD) activate.
-    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([5, 7]);
-    expect(comObjs(v)).toHaveLength(2);
+    // O-1..O-4 (unplaced P-M1, P-M0, P-ED), O-5 (unplaced memory-backed ref Access=None P-REFNONE),
+    // and O-6 (Parameter Access=None overridden by ref Access=ReadWrite) all stay off;
+    // only O-7 (block-heading P-HEAD) activates.
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([7]);
+    expect(comObjs(v)).toHaveLength(1);
     // The skipped choose on unplaced P-M1 does not mark its untaken <when test="2"> branch (P-SUB) as rejected.
     expect(v.rejectedRefs.has("M-TEST_A-45_P-SUB_R-1")).toBe(false);
     // Parameter memory still writes P-M1's default 1 at offset 1, P-SUB's default 7 at offset 3,
@@ -1051,14 +1055,14 @@ describe("unplaced memory-backed and editable memoryless parameters in <choose>"
   test("once placed, memory-backed and editable memoryless parameters match their own ref's tests and reject untaken branches without activating unplaced sibling refs", () => {
     const v = buildDeviceConfig(unplacedApp, new Map([["M-TEST_A-45_P-SW_R-1", "1"]]));
     // R-1 is placed (activates O-1), while sibling R-2 stays unplaced (O-2 stays off).
-    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 3, 4, 5, 7]);
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 3, 4, 7]);
     expect(v.rejectedRefs.has("M-TEST_A-45_P-SUB_R-1")).toBe(true);
   });
 
   test("a placed sibling ParameterRef does not activate chooses on an unplaced sibling ref", () => {
     const v = buildDeviceConfig(unplacedApp, new Map([["M-TEST_A-45_P-SW_R-1", "2"]]));
     // R-2 is placed (activates O-2), while unplaced sibling R-1's choose (O-1) stays skipped and rejects nothing.
-    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([2, 5, 7]);
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([2, 7]);
     expect(v.rejectedRefs.has("M-TEST_A-45_P-SUB_R-1")).toBe(false);
   });
 
@@ -1066,19 +1070,144 @@ describe("unplaced memory-backed and editable memoryless parameters in <choose>"
     for (const sw of ["3", "4"]) {
       const v = buildDeviceConfig(unplacedApp, new Map([["M-TEST_A-45_P-SW_R-1", sw]]));
       // Assign targets R-1 (activates O-1), leaving unplaced/unassigned sibling R-2 (O-2) skipped.
-      expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 5, 7]);
-      expect(comObjs(v)).toHaveLength(3);
+      expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 7]);
+      expect(comObjs(v)).toHaveLength(2);
     }
   });
 
   test("a stored value on an unplaced memory-backed ref activates only that ref's chooses (assumption)", () => {
     const v = buildDeviceConfig(unplacedApp, new Map([["M-TEST_A-45_P-M1_R-1", "1"]]));
-    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 5, 7]);
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 7]);
   });
 
   test("an unplaced <choose> with an unsupported test token still refuses with PARAM_TEST_UNSUPPORTED", () => {
     const bad = parseAppConfig(xml.replace(`<when test="1"><ComObjectRefRef RefId="M-TEST_A-45_O-1_R-1" /></when>`, `<when test="on"><ComObjectRefRef RefId="M-TEST_A-45_O-1_R-1" /></when>`));
     expect(() => buildDeviceConfig(bad, new Map())).toThrow(expect.objectContaining({ code: "PARAM_TEST_UNSUPPORTED" }));
+  });
+});
+
+describe("unplaced Access=None memory-backed parameters in <choose> (M-0019_A-000C pattern)", () => {
+  // Gewiss M-0019_A-000C-11-DE9F-O00FC pattern: P-51_R-51 (Access="None", memory-backed, Value="0")
+  // is placed only inside an inactive branch while <choose ParamRefId="..._P-51_R-51"><when test="!=255">
+  // gates ComObject #4 (O-4_R-4) and parameter P-55_R-55. P-NONE_R-1 omits Access on the ref so this
+  // suite also exercises inherited parameter-level Access="None" (ref-level Access="None" is covered
+  // by P-REFNONE_R-1 in M-TEST_A-45 above). ETS skips <choose> tests on unplaced memory-backed
+  // Access="None" refs, whereas memoryless Access="None" Merkers still read as 0 and non-Access="None"
+  // property-backed parameters keep their default.
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/23"><ManufacturerData><Manufacturer RefId="M-TEST"><ApplicationPrograms>
+<ApplicationProgram Id="M-TEST_A-47" ApplicationNumber="47" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" Name="UnplacedAccessNoneMem" DefaultLanguage="en-US">
+  <Static>
+    <Code><RelativeSegment Id="M-TEST_A-47_RS-4" LoadStateMachine="4" Size="5" /></Code>
+    <ParameterTypes>
+      <ParameterType Id="M-TEST_A-47_PT-N"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255" /></ParameterType>
+    </ParameterTypes>
+    <Parameters>
+      <Parameter Id="M-TEST_A-47_P-SW" Name="Switch" ParameterType="M-TEST_A-47_PT-N" Text="Switch" Value="0"><Memory CodeSegment="M-TEST_A-47_RS-4" Offset="0" BitOffset="0" /></Parameter>
+      <Parameter Id="M-TEST_A-47_P-NONE" Name="NoneMem" ParameterType="M-TEST_A-47_PT-N" Text="NoneMem" Access="None" Value="0"><Memory CodeSegment="M-TEST_A-47_RS-4" Offset="1" BitOffset="0" /></Parameter>
+      <Parameter Id="M-TEST_A-47_P-MERKER" Name="Merker" ParameterType="M-TEST_A-47_PT-N" Text="Merker" Access="None" Value="1" />
+      <Parameter Id="M-TEST_A-47_P-PROP" Name="PropParam" ParameterType="M-TEST_A-47_PT-N" Text="PropParam" Value="1"><Property ObjectIndex="0" PropertyId="1" Offset="0" BitOffset="0" /></Parameter>
+      <Parameter Id="M-TEST_A-47_P-GATE" Name="Gated" ParameterType="M-TEST_A-47_PT-N" Text="Gated" Value="5"><Memory CodeSegment="M-TEST_A-47_RS-4" Offset="2" BitOffset="0" /></Parameter>
+      <Parameter Id="M-TEST_A-47_P-REJ" Name="Rej" ParameterType="M-TEST_A-47_PT-N" Text="Rej" Value="9"><Memory CodeSegment="M-TEST_A-47_RS-4" Offset="3" BitOffset="0" /></Parameter>
+      <Parameter Id="M-TEST_A-47_P-HEAD" Name="HeadMem" ParameterType="M-TEST_A-47_PT-N" Text="HeadMem" Access="None" Value="1"><Memory CodeSegment="M-TEST_A-47_RS-4" Offset="4" BitOffset="0" /></Parameter>
+    </Parameters>
+    <ParameterRefs>
+      <ParameterRef Id="M-TEST_A-47_P-SW_R-1" RefId="M-TEST_A-47_P-SW" />
+      <ParameterRef Id="M-TEST_A-47_P-NONE_R-1" RefId="M-TEST_A-47_P-NONE" />
+      <ParameterRef Id="M-TEST_A-47_P-NONE_R-2" RefId="M-TEST_A-47_P-NONE" />
+      <ParameterRef Id="M-TEST_A-47_P-MERKER_R-1" RefId="M-TEST_A-47_P-MERKER" />
+      <ParameterRef Id="M-TEST_A-47_P-PROP_R-1" RefId="M-TEST_A-47_P-PROP" />
+      <ParameterRef Id="M-TEST_A-47_P-GATE_R-1" RefId="M-TEST_A-47_P-GATE" />
+      <ParameterRef Id="M-TEST_A-47_P-REJ_R-1" RefId="M-TEST_A-47_P-REJ" />
+      <ParameterRef Id="M-TEST_A-47_P-HEAD_R-1" RefId="M-TEST_A-47_P-HEAD" />
+    </ParameterRefs>
+    <ComObjectTable>
+      ${[1, 3, 4, 5].map((n) => `<ComObject Id="M-TEST_A-47_O-${n}" Name="O${n}" Number="${n}" Text="O${n}" FunctionText="" ObjectSize="1 Bit" DatapointType="DPST-1-1" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" />`).join("")}
+    </ComObjectTable>
+    <ComObjectRefs>
+      ${[1, 3, 4, 5].map((n) => `<ComObjectRef Id="M-TEST_A-47_O-${n}_R-1" RefId="M-TEST_A-47_O-${n}" />`).join("")}
+    </ComObjectRefs>
+  </Static>
+  <Dynamic>
+    <ChannelIndependentBlock>
+      <ParameterBlock Id="M-TEST_A-47_PB-1" Name="main" Text="Main" ParamRefId="M-TEST_A-47_P-HEAD_R-1">
+        <ParameterRefRef RefId="M-TEST_A-47_P-SW_R-1" />
+        <choose ParamRefId="M-TEST_A-47_P-SW_R-1">
+          <when test="1">
+            <ParameterRefRef RefId="M-TEST_A-47_P-NONE_R-1" />
+          </when>
+          <when test="2">
+            <ParameterRefRef RefId="M-TEST_A-47_P-NONE_R-2" />
+          </when>
+          <when test="3">
+            <Assign TargetParamRefRef="M-TEST_A-47_P-NONE_R-1" Value="0" />
+          </when>
+        </choose>
+        <choose ParamRefId="M-TEST_A-47_P-NONE_R-1">
+          <when test="!=255"><ParameterRefRef RefId="M-TEST_A-47_P-GATE_R-1" /><ComObjectRefRef RefId="M-TEST_A-47_O-1_R-1" /></when>
+          <when test="255"><ParameterRefRef RefId="M-TEST_A-47_P-REJ_R-1" /></when>
+        </choose>
+        <choose ParamRefId="M-TEST_A-47_P-MERKER_R-1">
+          <when test="0"><ComObjectRefRef RefId="M-TEST_A-47_O-3_R-1" /></when>
+        </choose>
+        <choose ParamRefId="M-TEST_A-47_P-PROP_R-1">
+          <when test="1"><ComObjectRefRef RefId="M-TEST_A-47_O-4_R-1" /></when>
+        </choose>
+        <choose ParamRefId="M-TEST_A-47_P-HEAD_R-1">
+          <when test="1"><ComObjectRefRef RefId="M-TEST_A-47_O-5_R-1" /></when>
+        </choose>
+      </ParameterBlock>
+    </ChannelIndependentBlock>
+  </Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  const app47 = parseAppConfig(xml);
+
+  test("unplaced inherited Access=None memory-backed ref skips <when test> while memoryless Merkers still read 0, property-backed parameters keep default, and block headings still evaluate", () => {
+    const v = buildDeviceConfig(app47, new Map());
+    // O-1 (inherited param Access=None P-NONE_R-1 !=255) stays off;
+    // O-3 (memoryless Access=None Merker reads 0), O-4 (non-Access=None property-backed keeps default 1),
+    // and O-5 (memory-backed Access=None heading PB-1) all activate.
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([3, 4, 5]);
+    expect(v.imageValues.has("M-TEST_A-47_P-GATE_R-1")).toBe(false);
+    // Skipped choose does not mark untaken branches in rejectedRefs.
+    expect(v.rejectedRefs.has("M-TEST_A-47_P-REJ_R-1")).toBe(false);
+  });
+
+  test("placing the Access=None memory-backed ref activates its choose tests and rejects untaken branches", () => {
+    const v = buildDeviceConfig(app47, new Map([["M-TEST_A-47_P-SW_R-1", "1"]]));
+    expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 3, 4, 5]);
+    expect(v.imageValues.get("M-TEST_A-47_P-GATE_R-1")).toBe("5");
+    expect(v.rejectedRefs.has("M-TEST_A-47_P-REJ_R-1")).toBe(true);
+  });
+
+  test("placing a sibling ref (even with a stale stored value on the unplaced Access=None ref) does not activate the unplaced ref's choose", () => {
+    for (const overrides of [
+      new Map([["M-TEST_A-47_P-SW_R-1", "2"]]),
+      new Map([["M-TEST_A-47_P-SW_R-1", "2"], ["M-TEST_A-47_P-NONE_R-1", "0"]]),
+    ]) {
+      const v = buildDeviceConfig(app47, overrides);
+      expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([3, 4, 5]);
+      expect(v.imageValues.has("M-TEST_A-47_P-GATE_R-1")).toBe(false);
+    }
+  });
+
+  test("an active <Assign> or stored value on the unplaced Access=None memory-backed ref activates its choose when no sibling is placed", () => {
+    for (const overrides of [
+      new Map([["M-TEST_A-47_P-SW_R-1", "3"]]),
+      new Map([["M-TEST_A-47_P-NONE_R-1", "0"]]),
+    ]) {
+      const v = buildDeviceConfig(app47, overrides);
+      expect([...v.imageComObjects.keys()].sort((a, b) => a - b)).toEqual([1, 3, 4, 5]);
+      expect(v.imageValues.get("M-TEST_A-47_P-GATE_R-1")).toBe("5");
+    }
+  });
+
+  test("an unplaced Access=None memory-backed choose whose tests are skipped still refuses CHOOSE_DEFAULT_UNSETTLED on an impactful default branch", () => {
+    const withDefault = parseAppConfig(xml.replace(
+      `<when test="255"><ParameterRefRef RefId="M-TEST_A-47_P-REJ_R-1" /></when>`,
+      `<when default="true"><ComObjectRefRef RefId="M-TEST_A-47_O-1_R-1" /></when>`,
+    ));
+    expect(() => buildDeviceConfig(withDefault, new Map())).toThrow(expect.objectContaining({ code: "CHOOSE_DEFAULT_UNSETTLED" }));
   });
 });
 

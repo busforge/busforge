@@ -66,8 +66,6 @@ const KNOWN_DEVIATIONS = [
     [190, "01", "05"], [191, "2c", "00"], [193, "03", "0f"], [194, "84", "00"], [220, "01", "05"], [221, "2c", "00"], [250, "03", "0f"], [251, "84", "00"],
     [256, "01", "05"], [257, "2c", "00"], [267, "03", "0f"], [268, "84", "00"],
   ]),
-  // Unplaced Access="None" memory-backed parameter P-51_R-51 evaluated in <choose><when test="!=255"> activates CO #4.
-  "gewiss-000c-choose-unplaced-access-none-memory-param: M-0019_A-000C-11-DE9F-O00FC object 3 at 8: Busforge 4b, ETS 00 (1 project)",
   // 24-bit TypeTime Unit="PackedDaysHoursMinutesAndSeconds" encoded as raw big-endian integer instead of packed [s, m, h].
   ...byteDeviations("gewiss-000c-type-time-packed-units", "M-0019_A-000C-11-DE9F-O00FC", 4, [
     [336, "00", "01"], [337, "3c", "00"], [340, "00", "02"], [342, "02", "00"], [371, "00", "01"], [372, "3c", "00"], [380, "00", "01"], [381, "3c", "00"],

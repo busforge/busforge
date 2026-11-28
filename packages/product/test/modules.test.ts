@@ -389,6 +389,31 @@ test("a module behind an unplaced ParameterRef choose stays skipped even when a 
   }
 });
 
+test("a module behind an unplaced Access=None memory-backed choose stays skipped while a memoryless Access=None Merker still reads 0", () => {
+  const base = readFileSync(join(import.meta.dir, "fixtures", "sample-module-app.xml"), "utf8");
+  const xml = base
+    .replace("<Parameters />",
+      '<Parameters>' +
+      '<Parameter Id="M-TEST_A-2_P-M" Name="GateMem" ParameterType="M-TEST_A-2_PT-OnOff" Text="GateMem" Access="None" Value="0"><Memory CodeSegment="M-TEST_A-2_RS-4" Offset="0" BitOffset="0" /></Parameter>' +
+      '<Parameter Id="M-TEST_A-2_P-Z" Name="GateMerker" ParameterType="M-TEST_A-2_PT-OnOff" Text="GateMerker" Access="None" Value="1" />' +
+      '</Parameters>')
+    .replace("<ParameterRefs />",
+      '<ParameterRefs>' +
+      '<ParameterRef Id="M-TEST_A-2_P-M_R-1" RefId="M-TEST_A-2_P-M" Access="None" />' +
+      '<ParameterRef Id="M-TEST_A-2_P-Z_R-1" RefId="M-TEST_A-2_P-Z" />' +
+      '</ParameterRefs>')
+    .replace(/<Repeat Id="M-TEST_A-2_X-1"[\s\S]*?<\/Repeat>/,
+      `<choose ParamRefId="M-TEST_A-2_P-M_R-1"><when test="!=255"><Module Id="M-TEST_A-2_MD-1_M-1" RefId="M-TEST_A-2_MD-1" Name="Skipped"><NumericArg RefId="M-TEST_A-2_MD-1_A-2" AllocatorRefId="M-TEST_A-2_AL-1" /></Module></when></choose>` +
+      `<choose ParamRefId="M-TEST_A-2_P-Z_R-1"><when test="0"><Module Id="M-TEST_A-2_MD-1_M-2" RefId="M-TEST_A-2_MD-1" Name="Kept"><NumericArg RefId="M-TEST_A-2_MD-1_A-2" AllocatorRefId="M-TEST_A-2_AL-1" /></Module></when></choose>`)
+    .replace("<Static>", '<Static><Allocators><Allocator Id="M-TEST_A-2_AL-1" Name="Obj" Start="10" maxInclusive="99" /></Allocators>');
+  const app = parseAppConfig(xml);
+  const inst = resolveModuleInstances(app, new Map());
+  expect(inst).toEqual([{ id: "MD-1_M-2_MI-1", refId: "MD-1_M-2", args: [{ refId: "MD-1_A-2", value: "10" }] }]);
+  const view = buildDeviceConfig(app, new Map());
+  expect(view.moduleInstances).toEqual(inst);
+  expect([...view.imageComObjects.keys()]).toEqual([10]);
+});
+
 test("Parameter BaseValue adds the module instance numeric argument across allocator, choose, UI, Assign, and memory image", () => {
   const xml = `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/23"><ManufacturerData><Manufacturer RefId="M-TEST"><ApplicationPrograms>
