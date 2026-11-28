@@ -71,11 +71,25 @@ depends on is hardware-proven.
   value that fills its field or meets a non-zero `<Data>` byte) are refused until a capture shows them. The editor does not check a text against its field when it is saved: the
   refusal comes at the flash
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
-- **Raw-data parameters (`TypeRawData`).** No ETS download shows the layout of one, so the image writes
-  none and an operation that would have to write one away from its default or from what the device
-  holds is refused (`PARAM_RAW_DATA_UNSUPPORTED`); next capture: an ETS download of an application with a
-  raw-data parameter changed in the editor
+- **Raw-data parameters (`TypeRawData`).** An ETS download of a System B application with an active
+  `TypeRawData` parameter now shows its layout (4-byte big-endian byte length followed by the decoded
+  raw bytes), including for active `Access="None"` defaults; encoding `TypeRawData` in the image
+  builders is still open, and operations that would have to write one away from its default or from
+  what the device holds are refused (`PARAM_RAW_DATA_UNSUPPORTED`)
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
+- **Packed `TypeTime` units.** ETS downloads of applications with 24-bit `TypeTime` parameters using
+  `PackedDaysHoursMinutesAndSeconds` show that ETS encodes them as packed `[seconds, minutes, hours]`
+  bytes rather than a big-endian integer; encoding `PackedDaysHoursMinutesAndSeconds` (and verifying
+  or refusing other packed `TypeTime` units) is still open
+  ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
+- **Hidden `Access="None"` defaults under `MinEtsVersion="5.0"`.** Where an application has
+  `MinEtsVersion="5.0"` and no `DownloadInvisibleParameters`, ETS writes inactive `Access="None"`
+  parameter defaults into the image (overriding non-zero `<Data>` bytes where the default is `0` or
+  writing non-zero defaults over `0x00`), whereas Busforge currently skips inactive `Access="None"`
+  parameters.
+- **`<choose>` tests on unplaced `Access="None"` memory parameters.** ETS skips `<choose>` tests on
+  unplaced `Access="None"` memory-backed parameters, whereas Busforge currently evaluates them as
+  visible defaults and can activate communication objects ETS leaves disabled.
 - **`InitialValue` forms ETS's captures do not show.** A device placed in Busforge, or given another
   product, starts a text parameter at its `Parameter`'s translated `InitialValue`; an untranslated one,
   one on a `ParameterRef`, beside a ref's own `Value`, on another type or in a module definition refuses the

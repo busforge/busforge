@@ -96,6 +96,16 @@ test("a failure's class from the driver's recorded messages", () => {
   // ETS killed under the row (--inject-kill), and ETS gone while a step failed on what it met.
   expect(c("ETS's window is gone (before \"insert\")")).toBe("restart ets-gone");
   expect(c("ETS's window is gone: the catalogue's insert target is not line 1.1")).toBe("restart ets-gone");
+  // ETS refusing to delete a device locked by a stuck download, or a lingering non-ETS window at row start, triggers a clean ETS restart and retry of the row.
+  expect(c("ETS refuses to delete line 1.1's device (locked by an active operation): Validierung fehlgeschlagen")).toBe("restart ets-locked");
+  expect(c("a non-ETS window stays open on the display: Hinweis")).toBe("restart ets-window");
+  // Untrusted native Win32 window titles (with colons or host/ETS keywords) do not hijack dialog classification.
+  expect(c(`${UNKNOWN_DIALOG} (before "the download's end", window "Hersteller: Login fehlgeschlagen"): OK`)).toBe("dialog");
+  expect(c(`${UNKNOWN_DIALOG} (before "the download's end", window "Vendor: Connection reset by peer"): OK`)).toBe("dialog");
+  expect(c(`${UNKNOWN_DIALOG} (before "the download's end", window "Vendor: ETS needs a restart"): OK`)).toBe("dialog");
+  expect(c(`${UNKNOWN_DIALOG} (before "the download's end", window "Hersteller: Hinweis"): Bitte mit KNX ID anmelden`)).toBe("pause login");
+  // Recovery failure wrapping an unknown dialog still pauses as ETS unavailable.
+  expect(c(`ETS not recovered: a non-ETS window survived ETS restart (after: ${UNKNOWN_DIALOG} (before "the download's end", window "Hinweis"): OK)`)).toBe("pause ets");
   // A dialog the driver does not know: ETS's project details, opened under a row (--inject-dialog).
   expect(c(`${UNKNOWN_DIALOG} (before "insert"): 4 Busforge Sweep @ Details > © Historie > Beschreibung ++ Projekt-Eintrag hinzufiigen Zuletzt geandert Geschatzte ProjektgréRe 11/25/2026 2:12:14 PM P Projektverfolgung 10 Eintrage Vv 552,99 KB = G`)).toBe("dialog");
   // ETS's compatibility warning that did not close on Escape stays a driver failure of the row.

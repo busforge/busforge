@@ -45,11 +45,13 @@
 // A row the driver cannot finish gets driver-failed.txt first, then a full-resolution
 // screenshot (with its sidecar, keepScreen), the ETS6.log tail and the simulator's log; dialogs in ETS's window are
 // closed (cancelling where they offer it), otherwise ETS is restarted: only the processes `up` started, each known by
-// PID and start time.
+// PID and start time. A non-pause driver failure while an active download has not logged its end (timeout or native
+// Win32/Wine plug-in popup; not a compatibility-mode refusal or pause) restarts ETS unconditionally so no hung load
+// task stays alive to lock line 1.1.
 //
-// Between the steps of a row the driver checks that ETS's window is there and shows no dialog: a dialog it does not
-// expect fails the row (UNKNOWN_DIALOG, with its text and a full-resolution screenshot), a window that is gone fails it
-// as ETS gone.
+// Between the steps of a row (and during a download) the driver checks that ETS's window is there and shows no
+// unexpected dialog (neither a dimmed WPF modal nor a named native Win32/Wine popup window): one fails the row
+// (UNKNOWN_DIALOG, with its text and a full-resolution screenshot), a window that is gone fails it as ETS gone.
 //
 // THE BATCH (runBatch). The rows of the catalogue list (tools/ets-catalogue.ts) in its order, each written as a row is
 // under <out>/<application>/defaults/ with batch-result.json beside it (tools/ets-batch.ts: resume, failure classes,
@@ -60,9 +62,10 @@
 // ProductStore file falls back to the normal ETS export path. Before it starts, the bench host must be kept awake:
 // Home Assistant's switch.x390_wach on (HA_TOKEN; the host sleeps in the evening without it). Before each row ETS is
 // up and in its layout (its project open, no dialog).
-// A failure of a row is classified (classifyFailure): ETS gone or one of its internal errors restarts ETS and runs the
-// row once more; an unknown dialog ends the row driver-failed with its screenshot and closes the dialog (or restarts
-// ETS); a bench host that does not answer, a KNX-ID login ETS asks for, an online catalogue that does not answer or an
+// A failure of a row is classified (classifyFailure): ETS gone, one of its internal errors, a locked-device delete
+// refusal or a lingering non-ETS window restarts ETS and runs the row once more; an unknown dialog (WPF modal or native
+// Win32/Wine popup) ends the row driver-failed with its screenshot and closes the dialog (or restarts ETS, always when
+// a download was active); a bench host that does not answer, a KNX-ID login ETS asks for, an online catalogue that does not answer or an
 // ETS that cannot be started or brought back pauses the batch: it ends early (exit 3) and the row runs again on resume. A catalogue unit's row that ETS fails on
 // a `Required data mismatch` runs again with what ETS required (the identity loop, learnIdentity), at most
 // IDENTITY_ROUNDS times. A hardware whose second program is no PEI program ends driver-refused (no row of the list has one).
@@ -92,6 +95,8 @@ import { newSimUnit, SIM_UNITS, simUnitSpec, type SimUnitSpec } from "./sim-unit
 
 const HOST = process.env.ETS_HOST ?? "tf@192.168.1.231";
 const DISPLAY = ":5";
+const DISPLAY_WIDTH = 1920;
+const DISPLAY_HEIGHT = 1200;
 const ETS_BUILD = "ETS 6.4.1 Home (6.4.8718)";
 
 export const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -399,7 +404,7 @@ async function up(): Promise<void> {
   if (owned("display.pids").length === 0) {
     if (remote(`pgrep -f ${q(`^Xvfb ${DISPLAY}( |$)`)} || true`).trim()) fail(`another Xvfb serves ${DISPLAY}: not started by this driver, so not used`);
     remote(`${START}; cd ${q(h.state)}
-setsid nohup Xvfb ${DISPLAY} -screen 0 1920x1200x24 -nolisten tcp > xvfb.log 2>&1 < /dev/null & echo "xvfb $! $(st $!)" > display.pids; sleep 2
+setsid nohup Xvfb ${DISPLAY} -screen 0 ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}x24 -nolisten tcp > xvfb.log 2>&1 < /dev/null & echo "xvfb $! $(st $!)" > display.pids; sleep 2
 DISPLAY=${DISPLAY} setsid nohup openbox > openbox.log 2>&1 < /dev/null & echo "openbox $! $(st $!)" >> display.pids; sleep 1
 setsid nohup env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE x11vnc -display ${DISPLAY} -localhost -forever -shared -rfbauth "$HOME/.vnc/passwd" -rfbport 5905 > vnc.log 2>&1 < /dev/null & echo "x11vnc $! $(st $!)" >> display.pids; sleep 1`);
   }
@@ -444,14 +449,73 @@ async function down(): Promise<void> {
 }
 
 // ETS stopped (what of it `up` started and still runs) and started again; an ETS this driver did not start is
-// refused by `up`, so is one that crashed without ever being this driver's.
+// refused by `up`, so is one that crashed without ever being this driver's. Refuses recovery if a non-ETS window
+// (e.g. a popup from a separate plug-in process) survived the restart on the display.
 async function restartEts(): Promise<void> {
   if (!owned("ets.pids").length && !remote(`f=${q(`${host().state}/ets.pids`)}; [ -s "$f" ] && echo yes || true`).trim()) fail("ETS needs a restart, but this driver did not start it");
   await stopOwned("ets.pids");
   await up();
+  const foreign = foreignWindows();
+  if (foreign.length) fail(`a non-ETS window survived ETS restart on the display: ${foreign.map((w) => w.name).join(", ")}`);
 }
 
 // ---- ETS, step by step ----
+
+// Visible non-ETS top-level X11 windows on the display (e.g. a native Win32/Wine MessageBox opened by a manufacturer
+// download plug-in, which does not dim ETS's WPF window so dialogBox() misses it).
+export interface VisibleWindow { id: string; name: string; region: Region }
+
+// Parse `<id>\t<x>\t<y>\t<w>\t<h>\t<name>` lines from xdotool, filtering out ETS's own main window (`ETS6 - ...`),
+// malformed/nameless entries, and tiny helper windows, and clamping coordinates to the display size.
+export function parseForeignWindows(output: string): VisibleWindow[] {
+  const out: VisibleWindow[] = [];
+  for (const line of output.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 6) continue;
+    const [id, xs, ys, ws, hs, ...rest] = parts;
+    const name = rest.join("\t").trim();
+    if (!name || !xs.trim() || !ys.trim() || !ws.trim() || !hs.trim()) continue;
+    const x = Number(xs), y = Number(ys), w = Number(ws), h = Number(hs);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) continue;
+    if (w < 40 || h < 40) continue;
+    if (/^ETS6 - /.test(name)) continue;
+    const cx = Math.max(0, x), cy = Math.max(0, y);
+    const cw = Math.min(DISPLAY_WIDTH - cx, x + w - cx), ch = Math.min(DISPLAY_HEIGHT - cy, y + h - cy);
+    if (cw < 40 || ch < 40) continue;
+    out.push({ id, name, region: { x: cx, y: cy, w: cw, h: ch } });
+  }
+  return out;
+}
+
+// Named visible windows only: Wine and openbox may map untitled helper windows; an untitled blocking popup during a
+// download still hits the download timeout and restarts ETS cleanly via `downloadActive`.
+function foreignWindows(): VisibleWindow[] {
+  const out = remote(`for wid in $(DISPLAY=${DISPLAY} xdotool search --onlyvisible --name . 2>/dev/null || true); do
+  name=$(DISPLAY=${DISPLAY} xdotool getwindowname "$wid" 2>/dev/null || true)
+  [ -n "$name" ] || continue
+  x=""; y=""; w=""; h=""
+  while IFS== read -r k v; do
+    case "$k" in X) x=$v;; Y) y=$v;; WIDTH) w=$v;; HEIGHT) h=$v;; esac
+  done < <(DISPLAY=${DISPLAY} xdotool getwindowgeometry --shell "$wid" 2>/dev/null || true)
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$wid" "$x" "$y" "$w" "$h" "$name"
+done`);
+  return parseForeignWindows(out);
+}
+
+// First visible non-ETS popup window with a fresh screenshot of it, or null when only ETS is shown.
+function firstForeignDialog(s: Screen): { png: string; box: Region; windowName: string } | null {
+  const foreign = foreignWindows()[0];
+  return foreign ? { png: s.snap(), box: foreign.region, windowName: foreign.name } : null;
+}
+
+// Whether a row failure requires restarting ETS (rather than only closing WPF dialogs): never on a pause failure
+// (the host or dialog waits as-is), otherwise on any restart-classified failure or any failure while a download was
+// started and has not logged its end (an active download task or native Win32 plug-in popup would otherwise remain
+// stuck in ETS and lock line 1.1 for subsequent rows).
+export function needsEtsRestart(failure: FailureClass, opts: { downloadActive: boolean }): boolean {
+  return failure.kind !== "pause" && (failure.kind === "restart" || opts.downloadActive);
+}
 
 // ETS's window title names the tab in front: "ETS6 - Übersicht" or "ETS6 - <project>".
 function etsTitle(): string {
@@ -712,6 +776,12 @@ async function clearSearch(): Promise<void> {
   await sleep(1500);
 }
 
+// Whether a dialog's OCR text is ETS refusing to delete a device because an active operation locks it
+// ("Validierung fehlgeschlagen ... Ein oder mehrere Geräte sind zur Bearbeitung gesperrt. Wahrscheinlich werden diese
+// Geräte gerade heruntergeladen.").
+export const isLockedDeleteDialogText = (text: string) =>
+  textHasPhrase(text, "Validierung") && (textHasPhrase(text, "gesperrt") || textHasPhrase(text, "heruntergeladen"));
+
 // Every device of line 1.1 deleted; the deletion's confirmation, where ETS asks, given.
 async function emptyLine(s: Screen): Promise<void> {
   for (let attempt = 0; ; attempt++) {
@@ -723,10 +793,14 @@ async function emptyLine(s: Screen): Promise<void> {
     await sleep(1000);
     key("Delete");
     await sleep(2500);
-    const png = s.snap();
-    const box = dialogBox(png);
-    if (box) {
-      const yes = ["Ja", "Löschen", "OK"].map((b) => findText(dialogButtons(png, box), b)[0]).find(Boolean) ?? fail("ETS asks something on deleting a device that the driver does not know");
+    for (let d = 0; ; d++) {
+      const png = s.snap();
+      const box = dialogBox(png);
+      if (!box) break;
+      const text = dialogText(png, box) ?? "";
+      if (isLockedDeleteDialogText(text)) fail(`ETS refuses to delete line 1.1's device (locked by an active operation): ${text.slice(0, 200)}`);
+      if (d === 3) fail(`ETS keeps showing a dialog on deleting a device: ${text.slice(0, 200)}`);
+      const yes = ["Ja", "Löschen", "OK"].map((b) => findText(dialogButtons(png, box), b)[0]).find(Boolean) ?? fail(`ETS asks something on deleting a device that the driver does not know: ${text.slice(0, 200)}`);
       click(yes.cx, yes.cy);
       await sleep(2000);
     }
@@ -955,15 +1029,19 @@ async function refuseCompatibilityMode(s: Screen, dir: string, png: string, box:
 
 // ETS shows no dialog while it downloads: one ends the row at once, a product's download plug-in that needs the
 // compatibility mode ends driver-refused with dialog.png kept before Escape (ETS warns instead of downloading), any
-// other fails the row with its text ("Verbindung auswählen": the simulator's connection not available; a login; an
-// internal error) and its screenshot.
+// other (including a native Win32/Wine popup window opened by a download plug-in, which does not dim ETS's window)
+// fails the row with its text and screenshot.
 async function downloadDialogs(s: Screen, dir: string, before: string): Promise<void> {
   if (!etsTitle()) fail(`ETS's window is gone (before "${before}")`);
   const png = s.snap(), box = dialogBox(png);
-  if (!box) return;
-  const text = dialogText(png, box) ?? "";
-  if (isCompatibilityWarningText(text)) await refuseCompatibilityMode(s, dir, png, box, "at the download", text);
-  settled(s, dir, before, { png, box, text });
+  if (box) {
+    const text = dialogText(png, box) ?? "";
+    if (isCompatibilityWarningText(text)) await refuseCompatibilityMode(s, dir, png, box, "at the download", text);
+    settled(s, dir, before, { png, box, text });
+    return;
+  }
+  const foreign = firstForeignDialog(s);
+  if (foreign) settled(s, dir, before, foreign);
 }
 
 // Line 1.1 as the catalogue's bottom bar shows it ("1.1 TP Linie", which OCR may join into "1.1TP Linie" or "1.1TPLinie").
@@ -1169,7 +1247,8 @@ function dialogButtons(png: string, box: Region): Word[] {
 }
 
 // Dialogs in ETS's window closed, cancelling where they offer it (closing a result, cancelling a question,
-// confirming only what offers nothing else), else by Escape; one still open after that fails.
+// confirming only what offers nothing else), else by Escape; one still open after that (or a lingering native
+// Win32/Wine popup window) fails so recovery restarts ETS.
 async function closeDialogs(s: Screen): Promise<void> {
   for (let i = 0; ; i++) {
     const png = s.snap();
@@ -1181,17 +1260,25 @@ async function closeDialogs(s: Screen): Promise<void> {
     if (!button) { key("Escape"); await sleep(1000); }
     else { click(button.cx, button.cy); await sleep(1500); }
   }
+  const foreign = foreignWindows();
+  if (foreign.length) fail(`a non-ETS window stays open on the display: ${foreign.map((w) => w.name).join(", ")}`);
   if (!etsTitle()) fail("ETS's window is gone");
 }
 
-// Between two steps of a row: ETS's window is there and shows no dialog. A dialog here is none the driver expects: the
-// screen kept as dialog.png in `dir`, its text read, then the sidecar written with it, before the row fails.
-function settled(s: Screen, dir: string, before: string, seen?: { png: string; box: Region | null; text?: string }): void {
-  if (!etsTitle()) fail(`ETS's window is gone (before "${before}")`);
-  const png = seen ? seen.png : s.snap(), box = seen ? seen.box : dialogBox(png);
+// Between two steps of a row: ETS's window is there and shows no dialog. A dialog here (dimmed WPF modal or native
+// Win32/Wine popup window) is none the driver expects: the screen kept as dialog.png in `dir`, its text read, then the
+// sidecar written with it, before the row fails.
+function settled(s: Screen, dir: string, before: string, seen?: { png: string; box: Region | null; text?: string; windowName?: string }): void {
+  if (!seen && !etsTitle()) fail(`ETS's window is gone (before "${before}")`);
+  let png = seen ? seen.png : s.snap(), box = seen ? seen.box : dialogBox(png), windowName = seen?.windowName;
+  if (!box && !seen) {
+    const foreign = firstForeignDialog(s);
+    if (foreign) ({ png, box, windowName } = foreign);
+  }
   if (!box) return;
   // Kept before OCR reads it, which can fail too; its sidecar after, with the dialog's text where OCR read it.
-  const why = `${UNKNOWN_DIALOG} (before "${before}")`, kept = join(dir, "dialog.png");
+  const where = windowName ? `before "${before}", window "${windowName.replaceAll('"', "'")}"` : `before "${before}"`;
+  const why = `${UNKNOWN_DIALOG} (${where})`, kept = join(dir, "dialog.png");
   copyFileSync(png, kept);
   let text: string | undefined = seen?.text;
   try { if (text === undefined) text = dialogText(png, box)!; } finally { writeSidecar(kept, png, text === undefined ? why : `${why}: ${text}`); }
@@ -1951,8 +2038,9 @@ interface RowOptions {
 interface RowRun {
   dir: string; outcome: EtsOutcome | { kind: "sim-refused"; why: string } | { kind: "driver-refused"; why: string }; minutes: number;
   // recovered: ETS was brought back after a driver failure (its dialogs closed, or restarted).
+  // restartedEts: recovery restarted ETS itself (not only closed WPF dialogs), so batch.log can record every restart.
   // ia: the unit's address, where the row came that far.
-  failure?: FailureClass; recovered: boolean; unit?: RowSpec["unit"]; catalogueSpec?: CatalogueUnitSpec; simRefusals: string[]; ia?: string;
+  failure?: FailureClass; recovered: boolean; restartedEts: boolean; unit?: RowSpec["unit"]; catalogueSpec?: CatalogueUnitSpec; simRefusals: string[]; ia?: string;
 }
 
 // No catalogue unit for the row (no donor of its mask, a product identity the donor cannot carry).
@@ -2007,8 +2095,8 @@ async function runRow(o: RowOptions): Promise<RowRun> {
   const s = new Screen(dir);
   const log = join(dir, ROW_FILES.ets);
   let since: string | null = null;
-  let sim: Sim | null = null, wrong: Sim | null = null, ours = false;
-  let outcome: RowRun["outcome"] | undefined, failure: FailureClass | undefined, recovered = false;
+  let sim: Sim | null = null, wrong: Sim | null = null, ours = false, downloadActive = false;
+  let outcome: RowRun["outcome"] | undefined, failure: FailureClass | undefined, recovered = false, restartedEts = false;
   try {
     since = etsClock();
     if (remote(`lsusb | grep -c 147b || true`).trim() !== "0") console.log("note: the KNX-USB stick is plugged into the bench host; ETS6.log decides which interface ETS used");
@@ -2074,6 +2162,7 @@ async function runRow(o: RowOptions): Promise<RowRun> {
     settled(s, dir, "download");
     step("download");
     const started = etsClock();
+    downloadActive = true;
     key("ctrl+alt+shift+d");
     for (let i = 0; !etsLogHas(started, `StartLoadDevice(Application) ${ia} `); i++) {
       await downloadDialogs(s, dir, "the download's start");
@@ -2089,6 +2178,7 @@ async function runRow(o: RowOptions): Promise<RowRun> {
       if (Date.now() > until) fail(`ETS did not end the download of ${ia} within 300 s`);
       await sleep(2000);
     }
+    downloadActive = false;
     // ETS closes the tunnel after the task; the capture is whole then.
     for (let i = 0; i < 20 && sim && !sim.closedByClient(); i++) await sleep(500);
     etsLogSince(since, join(dir, ROW_FILES.ets6log));
@@ -2134,7 +2224,10 @@ async function runRow(o: RowOptions): Promise<RowRun> {
       saveEtsLog("driver-failed.txt");
       // Recovery only for an ETS this driver runs, and not where the batch pauses (the host does not answer, a login
       // or the catalogue waits with its dialog). ETS not brought back pauses the batch: no later row could run.
-      const recover = failure.kind === "restart" ? () => restartEts() : () => closeDialogs(s).catch(() => restartEts());
+      // A failure while a download was active (timeout or Win32 plug-in popup) always restarts ETS so no hung load
+      // task stays alive to lock line 1.1 for the next row.
+      const doRestart = async () => { await restartEts(); restartedEts = true; };
+      const recover = needsEtsRestart(failure, { downloadActive }) ? doRestart : () => closeDialogs(s).catch(doRestart);
       if (failure.kind !== "pause") {
         try {
           if (!ours) throw new Error("this driver did not start ETS for the row");
@@ -2167,7 +2260,7 @@ async function runRow(o: RowOptions): Promise<RowRun> {
   if (!existsSync(`${log}.sim.txt`)) writeFileSync(`${log}.sim.txt`, "");
   const refusals = simRefusals(readFileSync(`${log}.sim.txt`, "utf8"));
   if (refusals.length) console.log(`the simulator refused ${refusals.length}: ${refusals[0]}`);
-  return { dir, outcome: outcome ?? fail("the row ended without an outcome"), minutes: (Date.now() - t0) / 60_000, failure, recovered, unit, catalogueSpec, simRefusals: refusals, ...(ia ? { ia } : {}) };
+  return { dir, outcome: outcome ?? fail("the row ended without an outcome"), minutes: (Date.now() - t0) / 60_000, failure, recovered, restartedEts, unit, catalogueSpec, simRefusals: refusals, ...(ia ? { ia } : {}) };
 }
 
 // ---- the batch ----
@@ -2316,6 +2409,9 @@ async function batchRow(row: ListRow, b: BatchOptions, inject: RowOptions["injec
       attempts.push({ kind: "restarted", why, minutes: r.minutes, dir: moveAttempt(b.out, row.application) });
       appendLog(b.out, `${row.application}: ETS restarted (${r.failure.reason}), the row runs again: ${why}`);
       continue;
+    }
+    if (r.restartedEts) {
+      appendLog(b.out, `${row.application}: ETS restarted after failure (${r.failure ? r.failure.kind : "driver-failed"}): ${why}`);
     }
     let kind: RowKind = r.outcome.kind, rowWhy = why, more = "";
     if (r.outcome.kind === "completed" || r.outcome.kind === "ets-failed") {

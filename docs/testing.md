@@ -1173,10 +1173,16 @@ HA_TOKEN=... BUSFORGE_CORPUS=... bun run tools/ets-driver.ts batch <catalogue-li
 - **Before it starts**, the bench host must be kept awake (it sleeps in the evening otherwise): the batch
   reads its keep-awake switch in Home Assistant (`HA_TOKEN`) and refuses to start where it is not on.
 - **A failure of a row** is classified by its message (`classifyFailure`, `tools/ets-batch.ts`):
-  - ETS gone (its window, under any step) or one of its internal errors in a dialog (an exception's
-    text): ETS is restarted and the row runs once more; a second time it ends `driver-failed`.
-  - A dialog the driver does not know: the row ends `driver-failed` with the dialog's text and
-    screenshot; the dialog is closed (cancelled where it offers it, else Escape) or ETS restarted.
+  - ETS gone (its window, under any step), a locked-device delete validation refusal (a previous stuck
+    operation holding line 1.1), a lingering non-ETS window left on the display, or one of ETS's internal
+    errors in a dialog (an exception's text):
+    ETS is restarted and the row runs once more; a second time it ends `driver-failed`.
+  - A dialog the driver does not know (including a native Win32/Wine popup window opened by a
+    manufacturer download plug-in that does not dim ETS's main window): the row ends `driver-failed`
+    with the dialog's text and screenshot; the dialog is closed (cancelled where it offers it, else
+    Escape) or ETS restarted. Any non-pause driver failure while an active download has not logged its end
+    (timeout or plug-in popup; compatibility-mode refusals and pause failures leave ETS as-is) restarts ETS
+    cleanly before the next row so no hung load task stays alive to lock line 1.1.
   - A bench host that does not answer over ssh (or drops a connection in the middle of a command), a
     KNX-ID login ETS asks for, an online catalogue that does not answer, an ETS that cannot be started
     or brought back after a failure, or an ETS running in compatibility mode (`ETS6C.exe`): the batch pauses, writes why, and ends with exit code 3; the row

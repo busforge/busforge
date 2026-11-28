@@ -129,13 +129,14 @@ export function clearRowDir(out: string, application: string, stamp: string): st
 
 // pause: the batch stops and returns early, the row without a result (it runs again on resume): the bench host
 // does not answer (asleep), the KNX-ID login lapsed, the online catalogue does not answer, ETS cannot be started or
-// brought back (the driver then pauses it: runRow). restart: ETS is gone or
-// shows one of its internal errors; it is restarted and the row runs once more. dialog: a dialog the driver does
-// not know; the row is driver-failed with its screenshot, the dialog closed or ETS restarted. row: the row's own
-// failure, driver-failed.
+// brought back (the driver then pauses it: runRow). restart: ETS is gone, shows one of its internal errors, refuses
+// to delete a device locked by an active operation, or leaves a non-ETS window open on the display; ETS is restarted
+// and the row runs once more. dialog: a dialog the driver does not know (WPF modal or native Win32/Wine popup); the
+// row is driver-failed with its screenshot, the dialog closed or ETS restarted. row: the row's own failure,
+// driver-failed.
 export type FailureClass =
   | { kind: "pause"; reason: "host" | "login" | "catalogue" | "ets"; why: string }
-  | { kind: "restart"; reason: "ets-gone" | "ets-internal"; why: string }
+  | { kind: "restart"; reason: "ets-gone" | "ets-internal" | "ets-locked" | "ets-window"; why: string }
   | { kind: "dialog"; why: string }
   | { kind: "row"; why: string };
 
@@ -153,22 +154,39 @@ const CATALOGUE = /Online-Katalog|Produktdownload|WebException|Katalog.{0,40}(?:
 // modified"), or ETS's own error report.
 const ETS_INTERNAL = /Sammlung wurde ge|Collection was modified|Exception|unerwartete[nr]? Fehler|Ein Fehler ist aufgetreten|Fehlerbericht|Unhandled/i;
 const ETS_GONE = /^ETS's window is gone/;
+const ETS_LOCKED = /^ETS refuses to delete .*locked by an active operation/;
+const ETS_FOREIGN_WINDOW = /^a non-ETS window stays open on the display:/;
 // ETS that cannot be started, is not this driver's, or runs in compatibility mode (ETS6C.exe): nothing a row can change.
 const ETS_UNAVAILABLE = /ETS did not start:|ETS needs a restart|an ETS this driver did not start|another Xvfb serves|ETS not recovered|compatibility mode \(ETS6C\.exe\)/;
 
+// The OCR text carried after the prefix of a dialog failure message, without splitting on colons inside a native
+// window's title (`window "Vendor: Notice"`). Anchored at the start so wrapper failures (`ETS not recovered: ... (after:
+// ETS shows a dialog ...)`) still fall through to `ETS_UNAVAILABLE`.
+function extractDialogText(why: string): string | null {
+  if (why.startsWith(UNKNOWN_DIALOG)) {
+    const m = why.match(/^ETS shows a dialog the driver does not know \((?:before "[^"]*"(?:, window "[^"]*")?|[^()]*)\):\s*([\s\S]*)$/);
+    if (m) return m[1];
+  }
+  return why.startsWith(UNKNOWN_DIALOG) || /^ETS shows a dialog/.test(why) ? why.replace(/^[^:]*:\s*/, "") : null;
+}
+
 // What a failure of a row means for the batch, from the driver's message.
 export function classifyFailure(why: string): FailureClass {
-  if (HOST_DOWN.test(why)) return { kind: "pause", reason: "host", why };
-  if (ETS_UNAVAILABLE.test(why)) return { kind: "pause", reason: "ets", why };
   // ETS gone under a step, whatever the step met then (a dialog's text among it).
   if (ETS_GONE.test(why)) return { kind: "restart", reason: "ets-gone", why };
-  const dialog = why.startsWith(UNKNOWN_DIALOG) || /ETS shows a dialog/.test(why) ? why.replace(/^[^:]*:\s*/, "") : null;
+  if (ETS_LOCKED.test(why)) return { kind: "restart", reason: "ets-locked", why };
+  if (ETS_FOREIGN_WINDOW.test(why)) return { kind: "restart", reason: "ets-window", why };
+  // Check anchored dialog messages before HOST_DOWN / ETS_UNAVAILABLE so an untrusted native window title or OCR text
+  // (e.g. `window "Vendor: Connection reset by peer"`) cannot falsely pause the batch.
+  const dialog = extractDialogText(why);
   if (dialog !== null) {
     if (LOGIN.test(dialog)) return { kind: "pause", reason: "login", why };
     if (CATALOGUE.test(dialog)) return { kind: "pause", reason: "catalogue", why };
     if (ETS_INTERNAL.test(dialog)) return { kind: "restart", reason: "ets-internal", why };
     return { kind: "dialog", why };
   }
+  if (HOST_DOWN.test(why)) return { kind: "pause", reason: "host", why };
+  if (ETS_UNAVAILABLE.test(why)) return { kind: "pause", reason: "ets", why };
   return { kind: "row", why };
 }
 

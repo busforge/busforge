@@ -618,9 +618,11 @@ parameters with effective `Access` other than `"None"`** (`ParameterRef/@Access`
 An active `<Assign>` target still counts (shown on OpenKNX and `M-00B6_A-4537-03-9C38`). A stored value
 in `0.xml` on an unplaced union or plain parameter still counts in Busforge as well; the captures show
 only the unstored case for those, so that stored-value half is an assumption. Unplaced `Access="None"`
-parameters without `<Memory>` (Merkers) still read as `0`, and unplaced non-`Access="None"`
-property-backed or `Access="None"` memory-backed parameters keep their default until an ETS download
-shows otherwise.
+parameters without `<Memory>` (Merkers) still read as `0`. For unplaced non-`Access="None"`
+property-backed parameters Busforge keeps their default until an ETS download shows otherwise; for
+unplaced `Access="None"` memory-backed parameters an ETS download of `M-0019_A-000C-11-DE9F-O00FC`
+now shows ETS skipping `<choose>` tests (leaving the gated com-object disabled), whereas Busforge
+still evaluates them (open gap in [roadmap.md](roadmap.md)).
 
 A page parameter that a choose tests heads a reached `ParameterBlock` (its `ParamRefId`) on every product
 the captures show (`TypeNone`, no value: Gira Tastsensor 3, Theben Meteodata 140 S, ABB US/U 4.2), and

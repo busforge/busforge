@@ -309,7 +309,10 @@ that preserves a working device and one that corrupts a channel.
   ETS-flashed power supply misses 51 bytes of its image.
 - **A `<Union>` member or a module-instance (`…_MI-…`) parameter is owned only when it is the
   ACTIVE branch.** Overlapping branches must not all be written.
-- **An inactive `Access="None"` parameter is not owned.** The device byte stays.
+- **An inactive `Access="None"` parameter is currently not owned by Busforge.** The device byte
+  stays; ETS captures of applications with `MinEtsVersion="5.0"` and no `DownloadInvisibleParameters`
+  show ETS writing inactive `Access="None"` defaults into the image (open gap, see
+  [roadmap.md](roadmap.md)).
 - **A `BinaryValue` parameter writes the bytes of the enumeration its value names**, of any
   width. The Theben MIX 2 carries one `<Union>` of `Access="None"` "Objektlink" members per module
   slot (offsets 330, 842 and 1354 of its parameter segment, 21 to 116 bytes each), one member per
@@ -461,16 +464,20 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
   with by an `<Assign>` or a `<ParameterCalculation>` into one that does. The Jung 400021SE translates such `InitialValue`s on memoryless
   module texts its `<Assign>`s pass among themselves to name its pages; they keep their default.
 
-- **`TypeRawData` writes nothing.** No ETS download shows its layout, so the segment's `<Data>` or
-  the unit's bytes stay where it lies. A raw-data parameter in use away from its default (a full
-  download) or from the configuration the device was last programmed with (a parameter or structural
-  flash) refuses the operation (`PARAM_RAW_DATA_UNSUPPORTED`), and on a device never programmed from
-  this project the parameter flash refuses one in use at any value: it would keep the unit's bytes there.
+- **`TypeRawData` currently writes nothing.** An ETS download of an active `TypeRawData` parameter shows
+  a 4-byte big-endian byte length followed by the raw payload bytes, but Busforge does not yet encode
+  `TypeRawData`, so the segment's `<Data>` or the unit's bytes stay where it lies (including for active
+  `Access="None"` defaults). A raw-data parameter in use away from its default (a full download) or from
+  the configuration the device was last programmed with (a parameter or structural flash) refuses the
+  operation (`PARAM_RAW_DATA_UNSUPPORTED`), and on a device never programmed from this project the
+  parameter flash refuses one in use at any value: it would keep the unit's bytes there.
 
-- **`TypeTime` is a raw unsigned integer**, a count of its `Unit` (seconds, milliseconds),
-  and ETS stores it exactly that way (hardware-confirmed: a 60-second duration is stored as
-  `0x003C`). Treating it as an unrepresentable "other" type leaves its bytes at the default
-  instead.
+- **`TypeTime` is a raw unsigned integer for plain units** (seconds, milliseconds), and ETS stores it
+  exactly that way (hardware-confirmed: a 60-second duration is stored as `0x003C`). Treating it as an
+  unrepresentable "other" type leaves its bytes at the default instead. **Packed `TypeTime` units**
+  are different: ETS downloads of 24-bit `PackedDaysHoursMinutesAndSeconds` parameters show packed
+  `[seconds, minutes, hours]` bytes rather than a raw big-endian integer; encoding packed units (and
+  verifying or refusing other packed units) is still open (see [roadmap.md](roadmap.md)).
 - **`TypeIPAddress` carries no `SizeInBit`.** It is a 4-byte host address written as
   big-endian octets, so the width is pinned to 32 rather than read from the XML.
 - **Signedness must be tested exactly.** KNX writes `TypeNumber@Type` as `signedInt` or

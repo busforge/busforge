@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { catalogueXml } from "./corpus.ts";
 import { corpusDescribe } from "./corpus-test.ts";
-import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, LINE_11, narrowedCatalogueQuery, nextBatchSize, notLoadedMark, oneRowSelected, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
+import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
 import { tempDir } from "./test-temp.ts";
 
 test("a catalogue batch halves after a refusal and grows from the last size that loaded", () => {
@@ -316,6 +316,40 @@ test("waitDialogButton returns immediately when painted, retries transient misse
     },
   )).toBeNull();
   expect([reads, snaps, sleeps]).toEqual([4, 3, [300, 300, 300]]);
+});
+
+test("parseForeignWindows filters ETS's main window, malformed/nameless rows, and tiny helpers, clamps geometry, and surfaces Win32 popups", () => {
+  const out = [
+    "25165840\t0\t0\t1920\t1200\tETS6 - Busforge Sweep",
+    "25165841\t0\t0\t1920\t1200\tETS6 - Übersicht",
+    "25165842\t0\t0\t1920\t1200\t",
+    "25165843\t\t0\t256\t125\tMalformed",
+    "25165899\t10\t10\t20\t20\tWine Helper",
+    "25165912\t832\t540\t256\t125\tHinweis",
+    "25165955\t-10\t1100\t200\t150\tPlug-in\tNotice",
+  ].join("\n");
+  expect(parseForeignWindows(out)).toEqual([
+    { id: "25165912", name: "Hinweis", region: { x: 832, y: 540, w: 256, h: 125 } },
+    { id: "25165955", name: "Plug-in\tNotice", region: { x: 0, y: 1100, w: 190, h: 100 } },
+  ]);
+});
+
+test("isLockedDeleteDialogText matches ETS's locked-device validation failure and rejects normal delete dialogs", () => {
+  expect(isLockedDeleteDialogText("A\\ Validierung fehigeschlagen Linie 1.1 TP Linie' geloéscht Ein oder mehrere Gerate sind zur Bearbeitung gesperrt. Wahrscheinlich werden diese Gerate gerade heruntergeladen. Y OK")).toBe(true);
+  expect(isLockedDeleteDialogText("Möchten Sie das ausgewählte Gerät wirklich löschen? Ja Nein")).toBe(false);
+  expect(isLockedDeleteDialogText("Validierung fehlgeschlagen Ungültige Adresse")).toBe(false);
+});
+
+test("needsEtsRestart restarts ETS on restart-classified failures and active-download failures, never on pause", () => {
+  expect(needsEtsRestart({ kind: "restart", reason: "ets-gone", why: "gone" }, { downloadActive: false })).toBe(true);
+  expect(needsEtsRestart({ kind: "restart", reason: "ets-locked", why: "locked" }, { downloadActive: false })).toBe(true);
+  expect(needsEtsRestart({ kind: "restart", reason: "ets-window", why: "window" }, { downloadActive: false })).toBe(true);
+  expect(needsEtsRestart({ kind: "row", why: "ETS did not end the download of 1.1.55 within 300 s" }, { downloadActive: true })).toBe(true);
+  expect(needsEtsRestart({ kind: "dialog", why: 'ETS shows a dialog the driver does not know (before "the download\'s end", window "Hinweis"): ...' }, { downloadActive: true })).toBe(true);
+  expect(needsEtsRestart({ kind: "pause", reason: "host", why: "ssh timeout" }, { downloadActive: true })).toBe(false);
+  expect(needsEtsRestart({ kind: "pause", reason: "login", why: "KNX ID" }, { downloadActive: true })).toBe(false);
+  expect(needsEtsRestart({ kind: "row", why: "no catalogue row" }, { downloadActive: false })).toBe(false);
+  expect(needsEtsRestart({ kind: "dialog", why: "ETS shows a dialog" }, { downloadActive: false })).toBe(false);
 });
 
 test("productStoreAppPath validates manufacturer and application ids and rejects traversal", () => {

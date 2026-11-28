@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { corpusPath, driverScreenFile, type DriverScreen } from "./corpus.ts";
 import { corpusTest } from "./corpus-test.ts";
 import {
-  bottomBarInsert, catalogueDownloadDialog, catalogueGroups, catalogueHeader, cataloguePanelShown, catalogueProducts, catalogueSearchEmpty, compatibilityRefusalWhy, compatibilityWarning, dialogBox, dialogButton, dialogText, downloadEnabled, frontTabWidth, LINE_11,
+  bottomBarInsert, catalogueDownloadDialog, catalogueGroups, catalogueHeader, cataloguePanelShown, catalogueProducts, catalogueSearchEmpty, compatibilityRefusalWhy, compatibilityWarning, dialogBox, dialogButton, dialogText, downloadEnabled, frontTabWidth, isLockedDeleteDialogText, LINE_11,
   isCatalogueProgress, keepCompatibilityDialog, keepScreen, moveScreen, oneRowSelected, pickCatalogueRow, projectTabs, projectTabShown, propertiesTab, propertiesTable, propertyValue, SCREEN_FORMAT, searchGrid, selectionPattern, sidecarOf, step, treeRowBelow, treeRowIn,
 } from "./ets-driver.ts";
 import { tempDir } from "./test-temp.ts";
@@ -195,6 +195,13 @@ corpusTest("ETS's dialogs: its compatibility warning, after the insert and at th
   expect(dialogText(pw, pwBox)).toMatch(/Projektpasswort setzen.*Busforge Sweep/);
   const cancel = dialogButton(pw, pwBox, "Abbrechen");
   expect(cancel && cancel.cx >= 1210 && cancel.cx <= 1285 && cancel.cy >= 795 && cancel.cy <= 815).toBe(true);
+  // ETS refusing to delete a device locked by a stuck download: recognized by isLockedDeleteDialogText so emptyLine triggers a clean ETS restart.
+  const locked = screen("dialog-locked-delete"), lockedBox = dialogBox(locked)!;
+  expect(lockedBox).not.toBeNull();
+  const lockedText = dialogText(locked, lockedBox)!;
+  expect(isLockedDeleteDialogText(lockedText)).toBe(true);
+  const lockedOk = dialogButton(locked, lockedBox, "OK");
+  expect(lockedOk && lockedOk.cx >= 1230 && lockedOk.cx <= 1255 && lockedOk.cy >= 685 && lockedOk.cy <= 705).toBe(true);
   for (const name of ["tabs-one-project-line-collapsed", "overview-no-project", "catalogue-two-groups-katalog-tab"] as const) {
     expect(dialogBox(screen(name))).toBeNull();
     expect(dialogText(screen(name))).toBeNull();
