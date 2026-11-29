@@ -124,13 +124,6 @@ depends on is hardware-proven.
   allocators; (2) inactive non-union module-instance (`…_MI-…`) parameters are skipped even when
   `hiddenParameterRule()` returns `"default"` (`MinEtsVersion >= 5.0` with no
   `DownloadInvisibleParameters`), whereas ETS writes their defaults.
-- **System B com-object table sizing for `<ModuleDef>` (`BaseNumber`) objects.** Flat
-  `<Static><ComObjectTable>` declarations must stay sized to the declared maximum (hardware-proven
-  on the OpenKNX RaumController, where shortening the table below 1,359 caused a boot loop). In one
-  ETS wire capture of a modular application with flat objects (`1..17`) plus `<ModuleDef>`
-  (`BaseNumber`) objects up to declared `81`, ETS sized object 3 to the highest active module
-  object (`69`) rather than `81`; the exact rule distinguishing when ETS trims inactive
-  `<ModuleDef>` tail entries without violating flat-table firmware bounds is still open.
 - **Dataless System B segment image coverage across active `<Union>` tails.** On a dataless
   `RelativeSegment` with `Fill="0"` and `DownloadInvisibleParameters="Background"`, ETS's image covers
   the full parameter/union span so fill gaps shorter than 31 bytes (including inactive tail bytes of

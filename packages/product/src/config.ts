@@ -269,21 +269,22 @@ export interface DeviceConfigBuild extends DeviceConfigView {
   // module com-objects. Carries the RESOLVED flags (ComObjectRef overrides applied), which
   // the com-object-table build needs. See buildDeviceConfig and CfgComObjImage.
   imageComObjects: Map<number, CfgComObjImage>;
-  // The System B com-object table entry count: the highest declared com-object number across flat
-  // `<ComObjectTable>` declarations and every module instance/branch, EXCEPT when `<ComObjectTable />`
-  // declares no flat com-objects at all and the active configuration reaches zero communication
-  // objects (`imageComObjects.size === 0`), in which case ETS allocates 2 bytes (`00 00`, count 0)
-  // rather than sizing from inactive module declarations (VIMAR 01506 at defaults). Whenever flat
-  // declarations exist or any com-object is active, the table covers every declared object because
-  // firmware such as thelsing/knx indexes `getGroupObject(n)` without bounds checks (hardware-proven:
-  // shortening the OpenKNX RaumController table from 1359 to the active maximum reverted the unit to
-  // factory). `buildComObjectTable` sizes the table to this. See buildDeviceConfig.
+  // The System B com-object table entry count: `max(0, maxStaticComObject, maxActiveComObject)`.
+  // Flat `<Static><ComObjectTable>` declarations always count up to their declared maximum, even
+  // when fewer or zero objects are active, because firmware such as thelsing/knx indexes
+  // `getGroupObject(n)` without bounds checks (hardware-proven: shortening the OpenKNX
+  // RaumController table from 1359 to the active maximum reverted the unit to factory; ETS also
+  // keeps the flat declared bound on GVS AMMA, Jung 400021SE, and Siemens/ABB 20DE/20DF).
+  // `<ModuleDef>` com-objects extend the table only up to the highest active object, never for
+  // inactive module declarations (ETS wire captures: VIMAR 01506 at count 0, OpenKNX PB.tp at
+  // count 71 of 73, ADE-KD at count 2 of 642, Weinzierl/Ekinex COU-TAP5 at count 69 of 81).
+  // `buildComObjectTable` sizes the table to this. See buildDeviceConfig.
   maxComObjectNumber: number;
   // The highest declared com-object number across flat declarations and every module instance/branch,
   // or null when the application declares no com-objects at all. Unlike maxComObjectNumber (clamped
-  // at 0 for 1-based System B and 0 for empty-`<ComObjectTable />` modular apps with zero active
-  // objects), null distinguishes "none declared" from "only object #0 declared" for 0-based MV-0705
-  // com-object tables and bounds System B read-back across any module object the device may hold.
+  // at 0 for 1-based System B and bounded to active objects beyond flat `<Static><ComObjectTable>`
+  // declarations), null distinguishes "none declared" from "only object #0 declared" for 0-based
+  // MV-0705 com-object tables and bounds System B read-back across any module object the device may hold.
   maxDeclaredComObject: number | null;
   // The value a top-level ParameterRef holds in this configuration, resolved like the view does
   // (device value, a placed sibling ref's value, ref or parameter default) against the final
@@ -1013,16 +1014,21 @@ function buildDeviceConfigReading(
   // - `maxDeclaredComObject`: the highest com-object number across flat `<ComObjectTable>`
   //   declarations and every module instance's declarations across all choose branches (used to
   //   bound MV-0705 linked-bit clearing and System B read-back).
-  // - `maxComObjectNumber`: the System B com-object table entry count. Equals `max(0, maxDeclaredComObject)`
-  //   whenever the application declares any flat `<ComObject>` in `<Static><ComObjectTable>` (even
-  //   when zero objects are active, as ETS writes on the GVS AMMA, or when active objects are lower,
-  //   as required by unbounded firmware such as the OpenKNX RaumController) or activates at least
-  //   one com-object. Only when `<ComObjectTable />` has no flat `<ComObject>`s AND zero com-objects
-  //   are active (`imageComObjects.size === 0`) does ETS allocate 2 bytes (`00 00`, count 0) instead
-  //   of sizing from inactive module declarations (VIMAR 01506 at defaults); partially active
-  //   modular cases stay at `maxDeclaredComObject` until a capture establishes otherwise.
+  // - `maxComObjectNumber`: the System B com-object table entry count, equal to
+  //   `max(maxStaticComObject, maxActiveComObject)` (non-negative):
+  //   - Flat `<Static><ComObjectTable>` declarations always keep their declared maximum
+  //     (`maxStaticComObject`), even when zero or fewer objects are active (required by unbounded
+  //     firmware such as OpenKNX RaumController up to 1359, and shown by ETS on GVS AMMA, Jung
+  //     400021SE, and Siemens/ABB 20DE/20DF).
+  //   - `<ModuleDef>` com-objects extend the table only up to the highest ACTIVE object
+  //     (`maxActiveComObject`), not inactive module declarations: ETS allocates count 0 (`00 00`)
+  //     when `<ComObjectTable />` is empty and zero module objects are active (VIMAR 01506, WAGO),
+  //     the active maximum when `<ComObjectTable />` is empty and module objects are partially
+  //     active (OpenKNX PB.tp: 71 of 73), `maxStaticComObject` when module objects above it are
+  //     inactive (ADE-KD: 2 of 642), and the active maximum when active module objects exceed
+  //     `maxStaticComObject` (Weinzierl/Ekinex COU-TAP5: 69 of 81).
   let maxDeclaredComObject: number | null = null;
-  let hasStaticComObject = false;
+  let maxStaticComObject = 0;
   const noteDeclared = (n: number) => { maxDeclaredComObject = maxDeclaredComObject === null ? n : Math.max(maxDeclaredComObject, n); };
   const comObjsByMod = new Map<string, typeof app.comObjects extends Map<string, infer V> ? V[] : never>();
   for (const o of app.comObjects.values()) {
@@ -1031,7 +1037,7 @@ function buildDeviceConfigReading(
       if (list) list.push(o);
       else comObjsByMod.set(o.moduleDefId, [o]);
     } else if (!o.baseNumber) {
-      hasStaticComObject = true;
+      if (o.number > maxStaticComObject) maxStaticComObject = o.number;
       noteDeclared(o.number);
     }
   }
@@ -1061,7 +1067,9 @@ function buildDeviceConfigReading(
     }
   };
   scanModuleComObjNums(app.dynamic, TOP, false);
-  const maxComObjectNumber = !hasStaticComObject && imageComObjects.size === 0 ? 0 : Math.max(0, maxDeclaredComObject ?? 0);
+  let maxActiveComObject = 0;
+  for (const n of imageComObjects.keys()) if (n > maxActiveComObject) maxActiveComObject = n;
+  const maxComObjectNumber = Math.max(maxStaticComObject, maxActiveComObject);
 
   // Stable sort each sibling list by DisplayOrder (equal/missing keeps document order).
   const blocks: CfgBlock[] = [];

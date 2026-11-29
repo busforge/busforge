@@ -30,17 +30,18 @@
 //      length, a checksum or an id. A wrong table is simply believed.
 //   2. `knx_facade.h getGroupObject(goNr)` indexes the table with NO bounds check. If the table is
 //      shorter than the highest com-object number the firmware actually uses, the device reads and
-//      writes past the end of its own heap array. So the table must cover every object the firmware
-//      can address, which is the highest com-object number the application DECLARES (across every
-//      choose branch and module instance), NOT merely the highest number the current configuration
-//      activates. Sizing it to the active maximum was hardware-fatal: the OpenKNX RaumController
-//      declares objects up to 1359 and its modules address them by fixed number, so a table claiming
-//      only 138 (the highest active object of a near-default config) sent the firmware off the end of
-//      its group-object array on boot, and the device death-looped and reverted to factory. ETS sizes
-//      to 1359. The one captured exception is a modular application whose `<Static><ComObjectTable />`
-//      declares no flat objects and whose active configuration reaches zero objects (VIMAR 01506 at
-//      defaults): ETS allocates 2 bytes (`00 00`, count 0). The count comes from buildDeviceConfig
-//      (maxComObjectNumber).
+//      writes past the end of its own heap array. So the table must cover every flat com-object the
+//      application DECLARES in `<Static><ComObjectTable>` (across every choose branch), NOT merely
+//      the highest number the current configuration activates. Sizing it to the active maximum was
+//      hardware-fatal: the OpenKNX RaumController declares objects up to 1359 and its modules
+//      address them by fixed number, so a table claiming only 138 (the highest active object of a
+//      near-default config) sent the firmware off the end of its group-object array on boot, and
+//      the device death-looped and reverted to factory. ETS sizes to 1359. For `<ModuleDef>`
+//      com-objects beyond flat `<Static><ComObjectTable>` declarations, ETS extends the table only
+//      up to the highest active object (`max(0, maxStaticComObject, maxActiveComObject)`): empty
+//      `<ComObjectTable />` with zero active objects allocates 2 bytes (`00 00`, count 0, VIMAR
+//      01506), and module objects beyond the flat bound extend the table only to the highest active
+//      one. The count comes from buildDeviceConfig (maxComObjectNumber).
 import type { AppConfig, ComObjFlags, ComObjPriority } from "./appconfig.ts";
 import type { CfgComObjImage, DeviceConfigBuild } from "./config.ts";
 import { ProductError } from "./errors.ts";
@@ -112,11 +113,11 @@ export function comObjectEntry(obj: CfgComObjImage): Buffer {
 // reach, stays 0x0000.
 //
 // The LENGTH is `declaredCount`, the System B table count from buildDeviceConfig.maxComObjectNumber
-// (the highest declared com-object number across flat declarations and module instances, or 0 when
-// `<ComObjectTable />` is empty and no com-object is active): entry i is object i, and firmware
-// indexes the table by fixed object number with no bounds check (see the header note). We still
-// Math.max with active keys defensively so a shorter `declaredCount` can never truncate an active
-// entry.
+// (`max(0, maxStaticComObject, maxActiveComObject)`: flat `<Static><ComObjectTable>` declarations
+// keep their full declared bound because firmware indexes them by fixed object number with no
+// bounds check, while `<ModuleDef>` com-objects extend the table only to the highest active object;
+// see the header note). We still Math.max with active keys defensively so a shorter `declaredCount`
+// can never truncate an active entry.
 //
 // `linked` is the set of com-object numbers that carry a group-address link (the same objects the
 // association table connects). ETS clears the Communication flag on every object WITHOUT a link, for

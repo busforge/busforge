@@ -637,15 +637,18 @@ read-back takes no flags of it.
 
 A configuration that activates no object (for example, every output of the GVS AMMA disabled) still
 gets the table: where `<Static><ComObjectTable>` declares flat objects, ETS writes the declared
-count with every entry `0x0000`, and so does Busforge. On a modular application whose
+count with every entry `0x0000`, and so does Busforge. In general, ETS sizes System B object 3 to
+`max(0, maxStaticDeclared, maxActive)`: flat `<Static><ComObjectTable>` declarations always keep
+their full declared bound (such as the OpenKNX RaumController up to 1,359, the Jung 400021SE up to
+1,327, or Siemens/ABB actuators up to 762), while `<ModuleDef>` com-objects extend the table only
+up to the highest **active** object, never for inactive module tails. On a modular application whose
 `<ComObjectTable />` declares no flat objects and whose active configuration reaches zero
 communication objects (such as the VIMAR 01506 at defaults), ETS allocates 2 bytes and writes count
-0 (`00 00`), and Busforge writes the same. Applications that declare flat objects up to a fixed
-upper bound (such as the OpenKNX RaumController, up to 1,359) must keep the full declared table
-length (see below); an open gap remains for `<ModuleDef>` (`BaseNumber`) objects, where one ETS
-wire capture of a modular application with flat objects plus active module instances shows ETS
-sizing object 3 to the highest active module object (69) rather than the highest inactive declared
-module object (81) while Busforge keeps the declared maximum (see [roadmap.md](roadmap.md)).
+0 (`00 00`); when flat declarations exist and all higher `<ModuleDef>` objects are inactive (as on
+ADE-KD, count 2 of 642), ETS keeps the flat declared bound; and when `<ModuleDef>` objects are
+partially active beyond any flat declarations (whether `<ComObjectTable />` is empty, as on OpenKNX
+PB.tp at 71 of 73, or declares lower flat objects, as on Weinzierl/Ekinex COU-TAP5 at 69 of 81),
+ETS sizes object 3 to `max(maxStaticDeclared, maxActive)`, and Busforge writes the same.
 
 The size field is the KNX "value field type" code, which is genuinely irregular (5 bytes is
 code 15, not 11), so it is written out rather than computed. The size comes from ETS's
@@ -664,18 +667,17 @@ bus arbitration order, not data.
    than the highest com-object number the firmware actually uses, the device reads and
    writes past the end of its own heap array.
 
-So the table must be as long as the highest com-object number the application **declares** across
-every flat `<Static><ComObjectTable>` entry and every choose branch (and today Busforge applies the
-same declared maximum to module instances), not merely the highest number the current configuration
-activates. Sizing it to the active maximum was hardware-fatal: an OpenKNX application declares
-objects up to 1359 and its modules address them by fixed number, so a table claiming 138 sent the
-firmware off the end of its array on boot, and the device death-looped and reverted to factory. For
-modular applications with `<ModuleDef>` (`BaseNumber`) objects, Busforge handles the empty
-`<ComObjectTable />` / zero-active-objects case as 2 bytes (`00 00`, count 0); trimming inactive
-`<ModuleDef>` tail entries when at least one module object is active (as observed in one ETS wire
-capture at count 69 vs declared 81) remains open until the general rule is established without
-violating flat-table firmware bounds ([roadmap.md](roadmap.md)). `buildDeviceConfig` reports
-`maxComObjectNumber` and `buildComObjectTable` sizes to it.
+So the table must be at least as long as the highest com-object number the application **declares**
+in `<Static><ComObjectTable>` across every choose branch, not merely the highest number the current
+configuration activates. Sizing it to the active maximum was hardware-fatal: an OpenKNX application
+declares flat objects up to 1,359 and its modules address them by fixed number, so a table claiming
+138 sent the firmware off the end of its array on boot, and the device death-looped and reverted to
+factory. For `<ModuleDef>` com-objects beyond the flat `<Static><ComObjectTable>` bound, ETS extends
+the table only up to the highest **active** com-object (`max(0, maxStaticDeclared, maxActive)`),
+including count 0 (`00 00`, 2 bytes) when `<ComObjectTable />` is empty and no module object is
+active. `buildDeviceConfig` reports this count as `maxComObjectNumber` (while keeping the full
+declared upper bound including inactive module instances in `maxDeclaredComObject` for MV-0705
+linked-bit clearing and System B read-back), and `buildComObjectTable` sizes to it.
 
 ### The Communication flag on unlinked objects
 

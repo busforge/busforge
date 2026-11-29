@@ -163,7 +163,10 @@ Read the LSM state with `PropertyValueRead(obj, PID = 5)`.
   that declares none (`GA_TABLE_CAPACITY_UNDECLARED`).
 - **Com-object table**: `[count:2][flags:1][typeOrSize:1] x count`, entry i is com-object i
   (1-based). An object numbered 0 has no entry, its place is the count; ETS still links its group
-  addresses to object 0 in the association table
+  addresses to object 0 in the association table. On System B, `count` is
+  `max(0, highest flat <Static><ComObjectTable> declaration, highest active com-object)`: flat
+  declarations keep their full declared bound even when inactive, while `<ModuleDef>` com-objects
+  extend the table only up to the highest active object
   ([device-memory-model.md](device-memory-model.md#system-b-layout)).
 
 ### Table layouts, System 7 (mask `MV-0705`)

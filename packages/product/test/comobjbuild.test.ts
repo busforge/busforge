@@ -1,9 +1,15 @@
 import { test, expect, describe } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   buildComObjectTable, buildComObjectTableMv0705, buildGroupTablesMv0705, comObjectEntry, objectSizeInBits, programIdStamp, refuseObjectZeroOverride, withLinkedCommFlags,
   parseAppConfig, buildDeviceConfig, ProductError,
   type CfgComObjImage,
 } from "@busforge/product";
+import { iaToNum } from "@busforge/knx";
+import { loadKnxproj, extractAppPrograms } from "../../project/src/index.ts";
+import { corpusPath } from "../../../tools/corpus.ts";
+import { corpusDescribe } from "../../../tools/corpus-test.ts";
+import { parseCapture, memoryImage, etsAllocations, reportedTableReferences, deviceRows, deviceConfiguration } from "../../../tools/etsdiff.ts";
 
 // The com-object table (L3) is the table a device consults for EVERY group telegram. The firmware
 // validates NOTHING it is handed (thelsing/knx TableObject::loadEvent accepts any bytes), so a
@@ -480,13 +486,13 @@ describe("a System B application, end to end", () => {
     expect(on.subarray(10, 12)).toEqual(Buffer.from([0b0100_0110, 0])); // O-5 active: T+C, Alert, 1 bit
   });
 
-  test("empty ComObjectTable with zero active objects yields 00 00; non-empty static table or any active object stays at maxDeclaredComObject", () => {
+  test("System B com-object table sizes to max(maxStaticDeclared, maxActive) on modular applications while keeping maxDeclaredComObject", () => {
     const modularXml = (staticComObjects: string, baseArg = "11", secondModule = "") => `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/23"><ManufacturerData><Manufacturer RefId="M-002C"><ApplicationPrograms>
 <ApplicationProgram Id="M-002C_A-1-1-0000" ApplicationNumber="1" ApplicationVersion="1" MaskVersion="MV-07B0" Name="mod">
 <Static>
 <Code><RelativeSegment Id="M-002C_A-1-1-0000_RS-04-00000" Offset="0" Size="8" LoadStateMachine="4"/></Code>
-<ParameterTypes><ParameterType Id="M-002C_A-1-1-0000_PT-1"><TypeRestriction Base="Value" SizeInBit="8"><Enumeration Text="off" Value="0"/><Enumeration Text="on" Value="1"/></TypeRestriction></ParameterType></ParameterTypes>
+<ParameterTypes><ParameterType Id="M-002C_A-1-1-0000_PT-1"><TypeRestriction Base="Value" SizeInBit="8"><Enumeration Text="off" Value="0"/><Enumeration Text="on" Value="1"/><Enumeration Text="all" Value="2"/></TypeRestriction></ParameterType></ParameterTypes>
 <Parameters><Parameter Id="M-002C_A-1-1-0000_P-1" ParameterType="M-002C_A-1-1-0000_PT-1" Text="en" Value="0"><Memory CodeSegment="M-002C_A-1-1-0000_RS-04-00000" Offset="0" BitOffset="0"/></Parameter></Parameters>
 <ParameterRefs><ParameterRef Id="M-002C_A-1-1-0000_P-1_R-1" RefId="M-002C_A-1-1-0000_P-1"/></ParameterRefs>
 <ComObjectTable>${staticComObjects}</ComObjectTable>
@@ -496,10 +502,21 @@ describe("a System B application, end to end", () => {
 <ModuleDef Id="M-002C_A-1-1-0000_MD-1" Name="m">
   <Arguments><Argument Id="M-002C_A-1-1-0000_MD-1_A-1" Name="base"/></Arguments>
   <Static>
-    <ComObjects><ComObject Id="M-002C_A-1-1-0000_MD-1_O-0" Number="0" BaseNumber="M-002C_A-1-1-0000_MD-1_A-1" Name="o" Text="o" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/></ComObjects>
-    <ComObjectRefs><ComObjectRef Id="M-002C_A-1-1-0000_MD-1_O-0_R-1" RefId="M-002C_A-1-1-0000_MD-1_O-0"/></ComObjectRefs>
+    <ComObjects>
+      <ComObject Id="M-002C_A-1-1-0000_MD-1_O-0" Number="0" BaseNumber="M-002C_A-1-1-0000_MD-1_A-1" Name="o0" Text="o0" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>
+      <ComObject Id="M-002C_A-1-1-0000_MD-1_O-4" Number="4" BaseNumber="M-002C_A-1-1-0000_MD-1_A-1" Name="o4" Text="o4" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>
+    </ComObjects>
+    <ComObjectRefs>
+      <ComObjectRef Id="M-002C_A-1-1-0000_MD-1_O-0_R-1" RefId="M-002C_A-1-1-0000_MD-1_O-0"/>
+      <ComObjectRef Id="M-002C_A-1-1-0000_MD-1_O-4_R-1" RefId="M-002C_A-1-1-0000_MD-1_O-4"/>
+    </ComObjectRefs>
   </Static>
-  <Dynamic><ParameterBlock Id="M-002C_A-1-1-0000_MD-1_PB-1" Name="mb" Text="mb"><choose ParamRefId="M-002C_A-1-1-0000_P-1_R-1"><when test="1"><ComObjectRefRef RefId="M-002C_A-1-1-0000_MD-1_O-0_R-1"/></when></choose></ParameterBlock></Dynamic>
+  <Dynamic><ParameterBlock Id="M-002C_A-1-1-0000_MD-1_PB-1" Name="mb" Text="mb">
+    <choose ParamRefId="M-002C_A-1-1-0000_P-1_R-1">
+      <when test="1"><ComObjectRefRef RefId="M-002C_A-1-1-0000_MD-1_O-0_R-1"/></when>
+      <when test="2"><ComObjectRefRef RefId="M-002C_A-1-1-0000_MD-1_O-0_R-1"/><ComObjectRefRef RefId="M-002C_A-1-1-0000_MD-1_O-4_R-1"/></when>
+    </choose>
+  </ParameterBlock></Dynamic>
 </ModuleDef>
 </ModuleDefs>
 <Dynamic>
@@ -509,35 +526,118 @@ describe("a System B application, end to end", () => {
 </Dynamic>
 </ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
 
-    // Empty <ComObjectTable /> + inactive module object #11: maxComObjectNumber is 0 (table 00 00),
-    // while maxDeclaredComObject remains 11.
+    const staticObj = (n: number) =>
+      `<ComObject Id="M-002C_A-1-1-0000_O-${n}" Number="${n}" Name="s${n}" Text="s${n}" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>`;
+
+    // Empty <ComObjectTable /> + inactive module objects (#11, #15): maxComObjectNumber is 0
+    // (table 00 00), while maxDeclaredComObject remains 15.
     const emptyStatic = parseAppConfig(modularXml(""));
     const offView = buildDeviceConfig(emptyStatic, new Map());
-    expect([offView.imageComObjects.size, offView.maxComObjectNumber, offView.maxDeclaredComObject]).toEqual([0, 0, 11]);
+    expect([offView.imageComObjects.size, offView.maxComObjectNumber, offView.maxDeclaredComObject]).toEqual([0, 0, 15]);
     expect(buildComObjectTable(offView.imageComObjects, offView.maxComObjectNumber, new Set()).toString("hex")).toBe("0000");
 
-    // Activating the module object #11 grows the System B table to 11 entries (24 bytes).
-    const onView = buildDeviceConfig(emptyStatic, new Map([["M-002C_A-1-1-0000_P-1_R-1", "1"]]));
-    expect([onView.imageComObjects.size, onView.maxComObjectNumber, onView.maxDeclaredComObject]).toEqual([1, 11, 11]);
-    const onTable = buildComObjectTable(onView.imageComObjects, onView.maxComObjectNumber, new Set());
-    expect(onTable.length).toBe(24);
-    expect(onTable.readUInt16BE(0)).toBe(11);
-    expect(onTable.subarray(22, 24).toString("hex")).toBe("4b00");
+    // Empty <ComObjectTable /> + partially active module object #11 (tail #15 inactive):
+    // sizes to active #11 (24 bytes), not declared #15, while maxDeclaredComObject stays 15.
+    const partialView = buildDeviceConfig(emptyStatic, new Map([["M-002C_A-1-1-0000_P-1_R-1", "1"]]));
+    expect([partialView.imageComObjects.size, partialView.maxComObjectNumber, partialView.maxDeclaredComObject]).toEqual([1, 11, 15]);
+    const partialTable = buildComObjectTable(partialView.imageComObjects, partialView.maxComObjectNumber, new Set());
+    expect(partialTable.length).toBe(24);
+    expect(partialTable.readUInt16BE(0)).toBe(11);
+    expect(partialTable.subarray(22, 24).toString("hex")).toBe("4b00");
 
-    // Non-empty <ComObjectTable> (object #2) + inactive module object #11: without a capture showing ETS
-    // shrinks a non-empty static table, maxComObjectNumber stays at maxDeclaredComObject (11).
-    const withStatic = parseAppConfig(modularXml(
-      `<ComObject Id="M-002C_A-1-1-0000_O-2" Number="2" Name="s" Text="s" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>`,
-    ));
+    // Activating the tail module object #15 as well grows the table to 15 entries (32 bytes).
+    const fullView = buildDeviceConfig(emptyStatic, new Map([["M-002C_A-1-1-0000_P-1_R-1", "2"]]));
+    expect([fullView.imageComObjects.size, fullView.maxComObjectNumber, fullView.maxDeclaredComObject]).toEqual([2, 15, 15]);
+    const fullTable = buildComObjectTable(fullView.imageComObjects, fullView.maxComObjectNumber, new Set());
+    expect(fullTable.length).toBe(32);
+    expect(fullTable.readUInt16BE(0)).toBe(15);
+
+    // Non-empty <ComObjectTable> (flat #2) + inactive module objects (#11, #15):
+    // keeps the flat declared bound (2 -> 6 bytes), ignoring inactive module objects.
+    const withStatic = parseAppConfig(modularXml(staticObj(2)));
     const staticOff = buildDeviceConfig(withStatic, new Map());
-    expect([staticOff.imageComObjects.size, staticOff.maxComObjectNumber, staticOff.maxDeclaredComObject]).toEqual([0, 11, 11]);
-    expect(buildComObjectTable(staticOff.imageComObjects, staticOff.maxComObjectNumber, new Set()).length).toBe(24);
+    expect([staticOff.imageComObjects.size, staticOff.maxComObjectNumber, staticOff.maxDeclaredComObject]).toEqual([0, 2, 15]);
+    expect(buildComObjectTable(staticOff.imageComObjects, staticOff.maxComObjectNumber, new Set()).toString("hex")).toBe("000200000000");
 
-    // Empty <ComObjectTable /> + active module object resolving to #0 (no object >= 1): refused with COM_OBJECT_TABLE_EMPTY.
+    // Non-empty <ComObjectTable> (flat #17) + two module instances (bases 25 and 69 -> active #25, #69,
+    // inactive tail #73): sizes to active #69 (140 bytes = 0x8c), while maxDeclaredComObject stays 73.
+    const twoInst = parseAppConfig(modularXml(
+      staticObj(17),
+      "25",
+      `<Module Id="M-002C_A-1-1-0000_MD-1_M-2" RefId="M-002C_A-1-1-0000_MD-1"><NumericArg RefId="M-002C_A-1-1-0000_MD-1_A-1" Value="69"/></Module>`,
+    ));
+    const twoInstPartial = buildDeviceConfig(twoInst, new Map([["M-002C_A-1-1-0000_P-1_R-1", "1"]]));
+    expect([twoInstPartial.imageComObjects.size, twoInstPartial.maxComObjectNumber, twoInstPartial.maxDeclaredComObject]).toEqual([2, 69, 73]);
+    const twoInstTable = buildComObjectTable(twoInstPartial.imageComObjects, twoInstPartial.maxComObjectNumber, new Set());
+    expect(twoInstTable.length).toBe(0x8c);
+    expect(twoInstTable.readUInt16BE(0)).toBe(69);
+
+    // Non-empty <ComObjectTable> (flat #200) + lower active module object (#11):
+    // flat declared maximum (200) is preserved even though active max is 11.
+    const highStatic = parseAppConfig(modularXml(staticObj(200)));
+    const highStaticView = buildDeviceConfig(highStatic, new Map([["M-002C_A-1-1-0000_P-1_R-1", "1"]]));
+    expect([highStaticView.imageComObjects.size, highStaticView.maxComObjectNumber, highStaticView.maxDeclaredComObject]).toEqual([1, 200, 200]);
+    expect(buildComObjectTable(highStaticView.imageComObjects, highStaticView.maxComObjectNumber, new Set()).length).toBe(2 + 200 * 2);
+
+    // Empty <ComObjectTable /> + active module object resolving to #0 only (with inactive #4 declared):
+    // maxComObjectNumber is 0 and buildComObjectTable refuses with COM_OBJECT_TABLE_EMPTY.
     const modZero = parseAppConfig(modularXml("", "0"));
     const zeroOn = buildDeviceConfig(modZero, new Map([["M-002C_A-1-1-0000_P-1_R-1", "1"]]));
-    expect([zeroOn.imageComObjects.size, zeroOn.maxComObjectNumber]).toEqual([1, 0]);
+    expect([zeroOn.imageComObjects.size, zeroOn.maxComObjectNumber, zeroOn.maxDeclaredComObject]).toEqual([1, 0, 4]);
     expect(() => buildComObjectTable(zeroOn.imageComObjects, zeroOn.maxComObjectNumber, new Set())).toThrow(expect.objectContaining({ code: "COM_OBJECT_TABLE_EMPTY" }));
+
+    // A <ModuleDef> <ComObject> without BaseNumber is still modular (moduleDefId set), not flat:
+    // inactive it must not inflate maxComObjectNumber past flat declarations, active it extends it.
+    const fixedNumModXml = modularXml(staticObj(2))
+      .replace(
+        `<ComObject Id="M-002C_A-1-1-0000_MD-1_O-4" Number="4" BaseNumber="M-002C_A-1-1-0000_MD-1_A-1"`,
+        `<ComObject Id="M-002C_A-1-1-0000_MD-1_O-4" Number="30"`,
+      );
+    const fixedNumMod = parseAppConfig(fixedNumModXml);
+    const fixedOff = buildDeviceConfig(fixedNumMod, new Map());
+    expect([fixedOff.maxComObjectNumber, fixedOff.maxDeclaredComObject]).toEqual([2, 30]);
+    const fixedOn = buildDeviceConfig(fixedNumMod, new Map([["M-002C_A-1-1-0000_P-1_R-1", "2"]]));
+    expect([fixedOn.maxComObjectNumber, fixedOn.maxDeclaredComObject]).toEqual([30, 30]);
   });
+});
+
+// Pin the System B com-object table sizing rule against ETS 6.4.1 captures in the private corpus
+// across every regime: empty static table (0 active and partially active), flat table with inactive
+// higher module objects, flat table with partially active higher module objects, flat table above
+// module objects, and flat-only OpenKNX RaumController (hardware safety invariant).
+corpusDescribe("System B com-object table sizing against ETS sweep captures", () => {
+  const cases = [
+    { row: "M-002C_A-05E2-10-FC64/defaults", label: "VIMAR 01506 (empty static, 0 active, 11 declared)", expectCount: 0, expectDeclared: 11, expectBytes: true },
+    { row: "M-00FA_A-2501-90-A0C8/defaults", label: "OpenKNX PB.tp (empty static, 71 active of 73 declared)", expectCount: 71, expectDeclared: 73, expectBytes: false },
+    { row: "M-02DC_A-0000-31-0EEB/defaults", label: "ADE-KD (flat 1..2, inactive module objects up to 642)", expectCount: 2, expectDeclared: 642, expectBytes: true },
+    { row: "M-0233_A-0002-01-F1F8/defaults", label: "COU-TAP5 (flat 1..17, active module #69 of 81 declared)", expectCount: 69, expectDeclared: 81, expectBytes: true },
+    { row: "M-0001_A-20DE-22-6369-O000A/defaults", label: "Siemens/ABB 20DE (flat 1..762 above active module #478)", expectCount: 762, expectDeclared: 762, expectBytes: true },
+    { row: "M-00FA_A-A012-55-0000/defaults", label: "OpenKNX RaumController (flat 1..1359 hardware bound)", expectCount: 1359, expectDeclared: 1359, expectBytes: true },
+  ];
+
+  for (const c of cases) {
+    test(c.label, () => {
+      const projBytes = readFileSync(corpusPath(`captures/ets-sweep/${c.row}/export.knxproj`));
+      const proj = loadKnxproj(projBytes, undefined, c.row);
+      const dev = proj.devices[0];
+      const xml = extractAppPrograms(projBytes, [dev.appProgramId]).get(dev.appProgramId)!;
+      const cfg = parseAppConfig(xml);
+      const conf = deviceConfiguration(cfg, deviceRows(proj, dev.id));
+      const view = buildDeviceConfig(cfg, conf.params, undefined, conf.instances);
+      expect([view.maxComObjectNumber, view.maxDeclaredComObject]).toEqual([c.expectCount, c.expectDeclared]);
+
+      const table = buildComObjectTable(view.imageComObjects, view.maxComObjectNumber, new Set(conf.links.map((l) => l.comObjNum)));
+      const cap = parseCapture(readFileSync(corpusPath(`captures/ets-sweep/${c.row}/ets.log`), "utf8"), iaToNum(dev.ia));
+      const alloc3 = etsAllocations(cap).get(3);
+      expect(alloc3?.size).toBe(table.length);
+
+      if (c.expectBytes) {
+        const ref3 = reportedTableReferences(cap).get(3)!;
+        const mem = memoryImage(cap.writes);
+        const ets = Buffer.from(Array.from({ length: alloc3!.size }, (_, i) => mem.get(ref3 + i) ?? alloc3!.fill ?? 0));
+        expect(table.toString("hex")).toBe(ets.toString("hex"));
+      }
+    }, 60_000);
+  }
 });
 

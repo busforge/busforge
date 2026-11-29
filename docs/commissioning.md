@@ -288,15 +288,16 @@ same way, instead of being turned away.
 None of these is visible in the code, each one has left a real device broken, and each is
 pinned by a test.
 
-### 1. The com-object table must cover every DECLARED object
+### 1. The com-object table must cover every declared flat object
 
 The firmware indexes its group-object array by fixed object number with **no bounds check**.
 A table sized to the highest *active* object number sends the firmware off the end of its own
 array on boot. On an OpenKNX device that meant a watchdog reset loop and, after five fast
-resets, the firmware erasing its own KNX flash region back to factory. The table must be as
-long as the highest object number the application **declares**, across every choose branch and
-every module instance (except when `<ComObjectTable />` declares no flat objects and zero
-com-objects are active, where ETS allocates 2 bytes `00 00`). See
+resets, the firmware erasing its own KNX flash region back to factory. The table must cover at
+least the highest flat object number the application **declares** in `<Static><ComObjectTable>`
+across every choose branch; `<ModuleDef>` com-objects extend the table only up to the highest
+*active* object (`max(0, maxStaticDeclared, maxActive)`, including 2 bytes `00 00` when
+`<ComObjectTable />` declares no flat objects and zero module objects are active). See
 [device-memory-model.md](device-memory-model.md), "The com-object table (L3)".
 
 ### 2. Unlinked objects must have their Communication flag cleared
