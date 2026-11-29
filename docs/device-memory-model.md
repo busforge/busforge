@@ -309,11 +309,17 @@ that preserves a working device and one that corrupts a channel.
   default.** ETS writes every such default and the device holds it: without this fallback, a freshly
   ETS-flashed power supply misses 51 bytes of its image.
 - **A `<Union>` member or a module-instance (`…_MI-…`) parameter is owned only when it is the
-  ACTIVE branch.** Overlapping branches must not all be written. Open gaps against ETS captures:
-  under `MinEtsVersion` 5 or later without `DownloadInvisibleParameters`, ETS writes inactive
-  non-union module-instance parameters at their defaults, and under `DownloadInvisibleParameters="None"`
-  ETS keeps the `<Data>` template for rejected user-facing `DefaultUnionParameter` members of idle
-  unions rather than writing their default (see [roadmap.md](roadmap.md)).
+  ACTIVE branch.** Overlapping branches must not all be written. For a top-level `<Union>` with no
+  active member on System B, ETS writes its user-facing `DefaultUnionParameter` when
+  `DownloadInvisibleParameters` is unset and `MinEtsVersion` is 5 or later, and keeps the `<Data>`
+  template unowned under `DownloadInvisibleParameters="None"` when every `ParameterRef` of that
+  `DefaultUnionParameter` lies in a rejected branch (for both user-facing and `Access="None"`
+  members); every other combination (unrejected under `"None"`, `"Background"`, `MinEtsVersion`
+  below 5 or unset, `LegacyPatchAlways`, or `Access="None"` / `TypeRawData` outside rejected
+  `"None"`) refuses (`PARAM_HIDDEN_UNSUPPORTED`) where default and template differ. Open gap
+  against ETS captures: under `MinEtsVersion` 5 or later without `DownloadInvisibleParameters`, ETS
+  writes inactive non-union module-instance parameters at their defaults (see
+  [roadmap.md](roadmap.md)).
 - **An inactive `Access="None"` plain parameter follows [R14](load-procedures.md#the-rules-by-level)
   where ETS captures prove it, and refuses (`PARAM_HIDDEN_UNSUPPORTED`) otherwise.** On System B
   without `DownloadInvisibleParameters` and with `MinEtsVersion` 5 or later, ETS writes inactive
@@ -326,7 +332,7 @@ that preserves a working device and one that corrupts a channel.
   them unowned. Unproven `Access="None"` combinations (such as System 7 without
   `DownloadInvisibleParameters`, System B `MinEtsVersion` 4, hidden `Access="None"`
   `LegacyPatchAlways` parameters, or idle `Access="None"` `DefaultUnionParameter` members outside
-  System B `"None"`) are refused where default and template differ.
+  rejected branches under System B `"None"`) are refused where default and template differ.
 - **A `BinaryValue` parameter writes the bytes of the enumeration its value names**, of any
   width. The Theben MIX 2 carries one `<Union>` of `Access="None"` "Objektlink" members per module
   slot (offsets 330, 842 and 1354 of its parameter segment, 21 to 116 bytes each), one member per

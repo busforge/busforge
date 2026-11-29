@@ -33,10 +33,6 @@ const KNOWN_DEVIATIONS = [
   // ETS's record of the com-object table dates from a download when object 3 had no link, and was not
   // written again after the project linked it; ETS's own later download writes 0x4f for the linked object.
   "gvs-amma-object-3-record-older-than-its-link: M-0085_A-0072-30-69AA object 3 at 6: Busforge 4f, ETS 4b (1 project)",
-  // Idle user-facing DefaultUnionParameter members written despite DownloadInvisibleParameters="None"
-  // (UP-60 at offset 91, UP-62 at offset 94); ETS keeps the template 0x00.
-  "alre-7315-idle-union-default-download-invisible-none: M-0088_A-7315-11-401D-O0048 object 4 at 91: Busforge a0, ETS 00 (1 project)",
-  "alre-7315-idle-union-default-download-invisible-none: M-0088_A-7315-11-401D-O0048 object 4 at 94: Busforge 60, ETS 00 (1 project)",
   // Under MinEtsVersion="5.0" without DownloadInvisibleParameters, Busforge misses inactive static defaults
   // between two disjoint module allocators (offsets 1150..1247) and inactive module-instance defaults (1256..1550).
   "m0233-0002-hidden-params-module-region-and-instances: M-0233_A-0002-01-F1F8 object 4 at 1150: Busforge 00, ETS 41 (1 project)",

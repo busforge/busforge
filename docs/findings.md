@@ -670,9 +670,9 @@ Several parameters, and union members, share one byte. Owning every byte a writt
 touches, and filling the byte's other bits from the application's `<Data>` template, is wrong. On
 the GVS AMMA byte 64 holds "Output 3&4 function" in its top two bits and that channel's unions in
 the rest. With the channel disabled the unions are idle; the full download writes their
-`DefaultUnionParameter` (0), as ETS does (open gap: under `DownloadInvisibleParameters="None"`, ETS
-keeps `<Data>` for rejected user-facing `DefaultUnionParameter` members of idle unions rather than
-writing their default, see [roadmap.md](roadmap.md)). A parameter flash that writes the template's 1s beside the
+`DefaultUnionParameter` (0), as ETS does (under `DownloadInvisibleParameters="None"`, ETS keeps
+`<Data>` for rejected `DefaultUnionParameter` members of idle unions, and Busforge leaves them
+unowned; unproven combinations refuse). A parameter flash that writes the template's 1s beside the
 two owned bits (`00` becomes `3f`) passes its read-back, because the device holds exactly what was
 written. The firmware does not ignore those bits: at the next group-address flash it sets the
 Communication, Read and Transmit flags of object 8 in the com-object table by itself while the
@@ -714,12 +714,14 @@ changed between the two configurations and which ETS wrote:
 
 | Family (captured device) | ETS reads first | Parameter segment | Group and com-object tables |
 |---|---|---|---|
-| System B (GVS AMMA, Jung 400021SE) | nothing | unload, realloc **without** fill, then exactly the bytes its parameter model owns (GVS 229 of 2816, Jung 186 of 7701), idle unions' `DefaultUnionParameter` included | reallocated and written whole |
+| System B (GVS AMMA, Jung 400021SE) | nothing | unload, realloc **without** fill, then exactly the bytes its parameter model owns (GVS 229 of 2816, Jung 186 of 7701), idle unions' `DefaultUnionParameter` included where ETS writes them | reallocated and written whole |
 | System 7 memory-mapped (ABB US/U 4.2) | the tables and parameters | only the bytes that differ from the device | only the bytes that differ (2, 1 and 2) |
 | System 7 property-mapped (MDT BE-02001.02) | one read | (no parameter change) | written whole, the own individual address excepted |
 
 Busforge follows the same rules. The System B parameter flash owns the idle unions' defaults
-too and writes only the bytes holding an owned bit, each read back as it is written. It relies on
+where ETS writes them (top-level user-facing `DefaultUnionParameter` without
+`DownloadInvisibleParameters` from `MinEtsVersion` 5; rejected branches under `"None"` stay at the
+template) and writes only the bytes holding an owned bit, each read back as it is written. It relies on
 the device keeping the rest across the reallocation, as ETS does, only while the segment stays at
 its old address; if the allocation moves it, the whole image is written. Its final read-back
 checks every byte of the segment against the image or against the read before the flash. The

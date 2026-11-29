@@ -1683,9 +1683,10 @@ export class SystemBProfile extends DeviceProfile {
     assertComObjectTableStable(cfg, ctx.baseParams, ctx.params, ctx.moduleInstances ?? []);
     refuseUnencodableChange(cfg, ctx, true);
     // Surgical owned-byte target: only these bytes may be written; everything ETS computes that
-    // we cannot reproduce is preserved by sourcing unowned bytes from the live read. The unions with
-    // no active member are owned at their DefaultUnionParameter, as ETS's parameter download writes
-    // them (GVS AMMA partial-download capture: exactly the owned bytes, those included).
+    // we cannot reproduce is preserved by sourcing unowned bytes from the live read. Top-level
+    // unions with no active member are owned at their DefaultUnionParameter where ETS writes them
+    // (GVS AMMA partial-download capture: exactly the owned bytes, those included; kept at
+    // template for rejected branches under DownloadInvisibleParameters="None").
     const projected = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: ctx.moduleInstances, ownIdleUnionDefaults: true });
     if (!projected || projected.size === 0) throw new ProductError("EMPTY_IMAGE", "built an empty parameter image; refusing to flash");
     const mcb = declaredMcbWrites(proc, projected.size, "par");
