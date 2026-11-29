@@ -859,6 +859,10 @@ export function relativeFullDownloadRefusal(app: AppConfig, procedure: LoadProce
   const other = app.segments.find((sg) => sg.lsm === PEI_LSM) ?? app.segments.find((sg) => sg.lsm !== 4);
   if (other?.lsm === PEI_LSM) return { code: "PEI_PROGRAM_UNSUPPORTED", message: `the application carries a segment for the PEI program (${other.id}, LSM ${PEI_LSM}); the System B full download loads only the parameter segment and the tables, and no ETS capture shows how ETS loads such a program, refusing to leave it unloaded or out of date` };
   if (other) return { code: "FULL_DOWNLOAD_SEGMENT_UNKNOWN", message: `the application carries a segment on load-state machine ${other.lsm} (${other.id}); the System B full download loads only the parameter segment (LSM 4) and the tables, refusing to leave it unloaded` };
+  const paramSeg = app.segments.find((sg) => sg.lsm === 4);
+  if (paramSeg && paramSeg.data.length === 0 && paramSeg.mask) {
+    return { code: "FULL_DOWNLOAD_SEGMENT_UNKNOWN", message: `segment ${paramSeg.id} declares a <Mask> without <Data>; no ETS capture shows a mask on a dataless segment, refusing to guess which bytes it writes` };
+  }
   return relativeFullStepRefusal(procedure) ?? unfilledAllocationRefusal(app, procedure);
 }
 

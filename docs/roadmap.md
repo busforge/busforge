@@ -127,11 +127,11 @@ depends on is hardware-proven.
   `DownloadInvisibleParameters="Background"` (or unset with `MinEtsVersion` below 5), Busforge covers
   every byte of every declared `<Parameter>` (union members included) when `Fill="0"` and refuses
   unproven combinations (`Fill != 0` with unowned declared parameters, a `<Mask>` on a dataless
-  segment, module parameters on the segment, unknown-width or unaligned byte-oriented parameters such
-  as `TypeRawData`, `TypeColor` outside RGB/HSV, or unmodeled types, parameters lacking a
-  `CodeSegment`, unreferenced parameters covering unowned bytes, or an unproven
-  `DownloadInvisibleParameters`/`MinEtsVersion` combination with unowned declared parameters) until
-  an ETS capture shows them.
+  segment in full or partial form, module parameters on the segment, unknown-width, >6-byte integer,
+  unproven packed `TypeTime`, or unaligned byte-oriented parameters such as unowned `TypeRawData`,
+  `TypeColor` outside RGB/HSV, or unmodeled types, parameters lacking a `CodeSegment`, unreferenced
+  parameters covering unowned bytes, or an unproven `DownloadInvisibleParameters`/`MinEtsVersion`
+  combination with unowned declared parameters) until an ETS capture shows them.
 - **Merged parameter load procedures.** Only a minimal single-segment subset of the declared
   procedures is executed; a procedure with image-property stamps the engine cannot compute is
   refused (`LOAD_STEP_UNSUPPORTED`).

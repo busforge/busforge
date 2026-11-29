@@ -597,15 +597,18 @@ those a parameter owns, where it declares one). On a segment without `<Data>`, t
 - every byte covered by any declared parameter targeting the segment (union members included, while
   gaps with no declared `<Parameter>` stay outside the image even inside a `<Union>`) under
   `DownloadInvisibleParameters="Background"` or when `DownloadInvisibleParameters` is unset with
-  `MinEtsVersion` below 5 (`M-0006`, `M-0009`, `M-004E`, `M-006C`, `M-019C`, `M-02D9`, `M-035D` and
-  bussard's Mode 0 `syn-relseg-dataless-hidden`, which shows the hidden parameter written as `00 00`
-  rather than its default or fill; Mode 0 on a dataless segment stays refused by
-  `unfilledAllocationRefusal`). Unproven combinations (a `<Mask>` on a dataless segment,
-  module parameters, unknown-width or unaligned byte-oriented parameters including `TypeRawData` and
-  unmodeled types, parameters lacking a `CodeSegment`, unreferenced parameters covering unowned
-  bytes, an unproven `DownloadInvisibleParameters`/`MinEtsVersion` combination with unowned declared
-  parameters, or a filled allocation with a non-zero `Fill` when unowned declared parameter bytes are
-  present) are refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`).
+  `MinEtsVersion` below 5 (`M-0006`, `M-0009`, `M-006C`, `M-019C`, `M-02D9`, `M-035D`; `M-004E`
+  under Mode 0 confirms ETS's `RelMemory(4)` image coverage rather than a filled wire capture, and
+  bussard's Mode 0 `syn-relseg-dataless-hidden`, which has no inter-parameter gap, confirms that the
+  hidden parameter is written as `00 00` rather than its default or fill; Mode 0 on a dataless
+  segment stays refused by `unfilledAllocationRefusal`). Unproven combinations (a `<Mask>` on a
+  dataless segment in either full or partial form, module parameters, unknown-width or unaligned
+  byte-oriented parameters including unowned `TypeRawData`, unmodeled types, integers wider than 6
+  bytes, and unproven packed `TypeTime` units or widths, parameters lacking a `CodeSegment`,
+  unreferenced parameters covering unowned bytes, an unproven
+  `DownloadInvisibleParameters`/`MinEtsVersion` combination with unowned declared parameters, or a
+  filled allocation with a non-zero `Fill` when unowned declared parameter bytes are present) are
+  refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`).
 
 Of that image it writes every byte that differs from the allocation's fill and the image's bytes
 between two such bytes with fewer than 31 bytes between them, bytes outside the image counted; a

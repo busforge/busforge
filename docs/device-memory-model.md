@@ -581,8 +581,11 @@ On System B, a dataless `RelativeSegment` (no `<Data>`) starts from the allocati
 (`fullDownloadImageCoverage`) covers only owned bytes under `DownloadInvisibleParameters="None"` or
 unset with `MinEtsVersion` 5 or later, and covers every declared `<Parameter>` byte (union members
 included, leaving undeclared gaps even inside `<Union>` out of the image) under
-`DownloadInvisibleParameters="Background"` or unset with `MinEtsVersion` below 5
-([load-procedures.md](load-procedures.md)).
+`DownloadInvisibleParameters="Background"` or unset with `MinEtsVersion` below 5. Unproven
+`DownloadInvisibleParameters`/`MinEtsVersion` combinations with unowned declared parameters (as well
+as `<Mask>` without `<Data>` and unproven dataless background cases such as `Fill != 0` with unowned
+declared parameters, module parameters, >6-byte integers, or unknown-width/unaligned parameters) are
+refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`, [load-procedures.md](load-procedures.md)).
 
 ## Module and channel placement
 

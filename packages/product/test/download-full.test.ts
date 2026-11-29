@@ -691,9 +691,10 @@ describe("System B full download image coverage on dataless segments", () => {
     minEts?: string | null;
     fill?: string;
     includeGapParam?: boolean;
-    extraType?: "int" | "color" | "hsv" | "rgbw" | "raw" | "none" | "frac" | "other" | "text" | "textOdd" | "float";
+    extraType?: "int" | "int48" | "int64" | "color" | "hsv" | "rgbw" | "raw" | "none" | "frac" | "other" | "text" | "textOdd" | "float" | "packedHms24" | "packedMsm24" | "packedSm16" | "packedHms16" | "packedSm24" | "packedUnknown";
     extraBitOffset?: number;
     extraOffset?: number;
+    preferPartial?: boolean;
     withModule?: boolean;
     mask?: string;
     allActive?: boolean;
@@ -723,7 +724,23 @@ describe("System B full download image coverage on dataless segments", () => {
                       ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeText SizeInBit="12"/></ParameterType>`
                       : opts.extraType === "float"
                         ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeFloat Encoding="DPT 9" minInclusive="0" maxInclusive="100"/></ParameterType>`
-                        : `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="24" Type="unsignedInt" minInclusive="0" maxInclusive="16777215"/></ParameterType>`;
+                        : opts.extraType === "int48"
+                          ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="48" Type="unsignedInt" minInclusive="0" maxInclusive="281474976710655"/></ParameterType>`
+                          : opts.extraType === "int64"
+                            ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="64" Type="unsignedInt" minInclusive="0" maxInclusive="18446744073709551615"/></ParameterType>`
+                            : opts.extraType === "packedHms24"
+                              ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="24" Unit="PackedDaysHoursMinutesAndSeconds" minInclusive="0" maxInclusive="86399"/></ParameterType>`
+                              : opts.extraType === "packedMsm24"
+                                ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="24" Unit="PackedMinutesSecondsAndMilliseconds" minInclusive="0" maxInclusive="65535"/></ParameterType>`
+                                : opts.extraType === "packedSm16"
+                                  ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="16" Unit="PackedSecondsAndMilliseconds" minInclusive="0" maxInclusive="65535"/></ParameterType>`
+                                  : opts.extraType === "packedHms16"
+                                    ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="16" Unit="PackedDaysHoursMinutesAndSeconds" minInclusive="0" maxInclusive="65535"/></ParameterType>`
+                                    : opts.extraType === "packedSm24"
+                                      ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="24" Unit="PackedSecondsAndMilliseconds" minInclusive="0" maxInclusive="65535"/></ParameterType>`
+                                      : opts.extraType === "packedUnknown"
+                                        ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeTime SizeInBit="16" Unit="PackedCustomUnit" minInclusive="0" maxInclusive="65535"/></ParameterType>`
+                                        : `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="24" Type="unsignedInt" minInclusive="0" maxInclusive="16777215"/></ParameterType>`;
     const extraVal = opts.extraType === "color" || opts.extraType === "hsv" || opts.extraType === "rgbw" ? "#000000" : opts.extraType === "raw" ? "" : "0";
     const moduleDefs = opts.withModule
       ? `<ModuleDefs><ModuleDef Id="${APP_ID}_MD-1" Name="M1"><Arguments><Argument Id="${APP_ID}_MD-1_A-1" Name="Off"/></Arguments><Static><Parameters><Parameter Id="${APP_ID}_MD-1_P-1" Name="mp" ParameterType="${APP_ID}_PT-8" Text="mp" Value="0"><Memory CodeSegment="${SEG}" Offset="0" BitOffset="0" BaseOffset="${APP_ID}_MD-1_A-1"/></Parameter></Parameters><ParameterRefs><ParameterRef Id="${APP_ID}_MD-1_P-1_R-1" RefId="${APP_ID}_MD-1_P-1"/></ParameterRefs></Static><Dynamic/></ModuleDef></ModuleDefs>`
@@ -784,7 +801,7 @@ describe("System B full download image coverage on dataless segments", () => {
   </LoadProcedure>
   <LoadProcedure MergeId="4"><LdCtrlWriteRelMem AppliesTo="full,par" ObjIdx="4" Offset="0" Size="${SIZE}" Verify="true"/></LoadProcedure>
 </LoadProcedures>
-<Options${dipAttr}/>
+<Options${dipAttr}${opts.preferPartial ? ' PreferPartialDownloadIfApplicationLoaded="true"' : ""}/>
 </Static>
 ${moduleDefs}
 <Dynamic><ChannelIndependentBlock><ParameterBlock Id="${APP_ID}_PB-1" Name="main" Text="Main">
@@ -913,6 +930,41 @@ ${moduleDefs}
     const oddTextCfg = parseAppConfig(makeXml({ dip: "Background", extraType: "textOdd" }));
     refuseMsg(() => fullDownloadImageCoverage(oddTextCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unaligned byte-oriented/);
 
+    // >6-byte integer (> MAX_INT_BYTES) refused; 6-byte (48-bit) integer accepted.
+    const int64Cfg = parseAppConfig(makeXml({ dip: "Background", extraType: "int64" }));
+    refuseMsg(() => fullDownloadImageCoverage(int64Cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /> 6/);
+    const int48Cfg = parseAppConfig(makeXml({ dip: "Background", extraType: "int48" }));
+    const int48Cov = fullDownloadImageCoverage(int48Cfg, new Array(SIZE).fill(0), { fillByte: 0 });
+    expect(int48Cov.slice(20, 26)).toEqual([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    expect(int48Cov[26]).toBe(0);
+
+    // Proven packed TypeTime (unit, sizeInBit) layouts accepted; unproven packed layouts or non-zero bitOffset refused.
+    for (const [extraType, bytes] of [["packedHms24", 3], ["packedMsm24", 3], ["packedSm16", 2]] as const) {
+      const cfg = parseAppConfig(makeXml({ dip: "Background", extraType }));
+      const cov = fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 });
+      expect(cov.slice(20, 20 + bytes)).toEqual(new Array(bytes).fill(0xff));
+      expect(cov[20 + bytes]).toBe(0);
+    }
+    for (const [extraType, extraBitOffset] of [["packedHms16", 0], ["packedSm24", 0], ["packedUnknown", 0], ["packedSm16", 1]] as const) {
+      const cfg = parseAppConfig(makeXml({ dip: "Background", extraType, extraBitOffset }));
+      refuseMsg(() => fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /packed time layout/);
+    }
+
+    // Active TypeRawData filling its full 4 + MaxSize reservation (all 7 bytes owned) passes under Background;
+    // a shorter payload leaving trailing MaxSize bytes unowned still refuses.
+    const rawActiveXml = (val: string) => makeXml({
+      dip: "Background", allActive: true, extraType: "raw",
+      extraXml: `<Parameter Id="${APP_ID}_P-RAW" Name="raw" ParameterType="${APP_ID}_PT-EXTRA" Text="raw" Value="${val}"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-RAW_R-1" RefId="${APP_ID}_P-RAW"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-RAW_R-1"/>`,
+    });
+    const rawFullCfg = parseAppConfig(rawActiveXml("AQID")); // 3 bytes == MaxSize="3" -> 7 bytes owned
+    const rawFullTarget = buildRelativeSegmentTarget(rawFullCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    expect(fullDownloadImageCoverage(rawFullCfg, rawFullTarget.owned, { fillByte: 0 })).toEqual(rawFullTarget.owned);
+    const rawShortCfg = parseAppConfig(rawActiveXml("")); // 0 bytes < MaxSize="3" -> trailing 3 bytes unowned
+    const rawShortTarget = buildRelativeSegmentTarget(rawShortCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    refuseMsg(() => fullDownloadImageCoverage(rawShortCfg, rawShortTarget.owned, { fillByte: 0 }), /unknown width/);
+
     // Out-of-bounds parameter, missing CodeSegment, and unreferenced <Parameter> (no ParameterRef): refuse.
     const oobCfg = parseAppConfig(makeXml({ dip: "Background", extraOffset: SIZE - 2 }));
     refuseMsg(() => fullDownloadImageCoverage(oobCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /reaching offset/);
@@ -935,8 +987,9 @@ ${moduleDefs}
     refuseMsg(() => fullDownloadImageCoverage(unrefCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /no ParameterRef/);
 
     // Unproven option (MinEtsVersion unset, zero/malformed MinEtsVersion, or unknown DownloadInvisibleParameters)
-    // refuses when unowned params exist, and passes when every declared parameter byte is already owned.
-    for (const opts of [{ minEts: null }, { minEts: "0.0" }, { minEts: "3bogus" }, { dip: "All", minEts: "5.0" }]) {
+    // refuses with the option refusal when unowned params exist (even alongside a module or TypeRawData param),
+    // and passes when every declared parameter byte is already owned.
+    for (const opts of [{ minEts: null }, { minEts: "0.0" }, { minEts: "3bogus" }, { dip: "All", minEts: "5.0" }, { minEts: null, withModule: true }, { minEts: null, extraType: "raw" as const }]) {
       const cfg = parseAppConfig(makeXml(opts));
       const target = buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
       refuseMsg(() => fullDownloadImageCoverage(cfg, target.owned, { fillByte: 0 }), /DownloadInvisibleParameters/);
@@ -945,9 +998,16 @@ ${moduleDefs}
     const allActTarget = buildRelativeSegmentTarget(allActCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
     expect(fullDownloadImageCoverage(allActCfg, allActTarget.owned, { fillByte: 0 })).toEqual(allActTarget.owned);
 
-    // Dataless segment with <Mask> or mismatched ownership length: refuse.
-    const maskCfg = parseAppConfig(makeXml({ dip: "Background", mask: Buffer.alloc(SIZE, 0xff).toString("base64") }));
+    // Dataless segment with <Mask> is refused across capabilities, fresh full download, partial full download,
+    // and direct fullDownloadImageCoverage; mismatched ownership length also refuses.
+    const maskXml = makeXml({ dip: "Background", preferPartial: true, mask: Buffer.alloc(SIZE, 0xff).toString("base64") });
+    const maskCfg = parseAppConfig(maskXml);
+    const maskProc = parseLoadProcedures(maskXml);
+    expect(classify(maskCfg).capabilities().fullDownload).toBe(false);
     refuseMsg(() => fullDownloadImageCoverage(maskCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /<Mask> without <Data>/);
+    refuseMsg(() => classify(maskCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: maskProc }), /<Mask> without <Data>/);
+    const unitMemory = { params: Buffer.alloc(SIZE, 0x00), paramsAt: 0x4000, paramsMcb: null, comObj: Buffer.from([0, 1, 0x00, 0x00]), comObjAt: 0x5200, comObjMcb: null };
+    refuseMsg(() => classify(maskCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: maskProc, unitHoldsApplication: true, unitMemory }), /<Mask> without <Data>/);
     const bgCfg = parseAppConfig(makeXml({ dip: "Background" }));
     refuseMsg(() => fullDownloadImageCoverage(bgCfg, [0, 0], { fillByte: 0 }), /ownership has 2/);
   });

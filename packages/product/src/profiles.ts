@@ -6,7 +6,7 @@ import { resolveModuleInstances } from "./modules.ts";
 import { assertComObjectTableStable } from "./comobjtable.ts";
 import { buildComObjectTable, comObjectTableRefusal, refuseObjectZeroOverride, programIdStamp, withLinkedCommFlags, linkedBitObjects, refuseAppCommOffLinks, downloadPluginRefusal, withInstanceOverrides, refuseUnwritableOverrides, decodeComObjectTable, decodeComObjectTableMv0705, comObjFlagsDiffering, refuseUnknownDeviceFlags, changedEntryBits, type ComObjInstanceOverride, type ObservedComObjFlags, type OverridableBit } from "./comobjbuild.ts";
 import { buildDeviceConfig, refuseUnreachedInstances, type DeviceCapabilities, type CfgComObjImage, type DeviceConfigBuild } from "./config.ts";
-import { byteWidth, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
+import { byteWidth, MAX_INT_BYTES, validRawMaxSize, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
 import { buildGroupTables, buildGroupTablesMv0705, decodeGroupTables, decodeGroupTablesMv0705, type ComObjectLink } from "./grouptables.ts";
 import { assessParCoverage, malformedStepRefusal, fullDownloadParCoverage, systemBMasterResets, declaredPropChecks, relParamFillByte, relParamFullMode, declaredMcbWrites, unrunGrpSteps, lsmIdx, stepAddress, type ParCoverage, type LoadProcedures, type McbWrite } from "./loadproc.ts";
 import { planAbsoluteParFlash, buildAbsoluteParFlash, absoluteStructuralBuild, planRelativeParFlash, planRelativeStructuralFlash, planRelativePartialFullDownload, changedOwned, differentialMask, declaredMcbRegions, type McbRegion, planAbsoluteStructuralFlash, absoluteStructuralImages, differingBytes, planAbsoluteFullDownload, absoluteFullStepRefusal, fullDownloadSegmentRefusal, absoluteFullForm, withClosing, withConfirmedRestart, planSystem7GaFlash, planSystem7TableBrackets, fullDownloadImageDigest, procedureSizeRefusal, relativeFullDownloadRefusal, type AbsFullSegment } from "./deviceflash.ts";
@@ -310,11 +310,18 @@ const closesAtOnce = (app: AppConfig): boolean => !SETTLE_BEFORE_RESTART.has(app
 //    M-0009, M-004E, M-006C, M-019C, M-02D9, M-035D and bussard's Mode-0 syn-relseg-dataless-hidden).
 // A mask of another length than the segment, marking single bits, or on a dataless segment, a <Data>
 // shorter than the segment, and dataless background/unproven coverage with module parameters,
-// unknown-width or misaligned byte-oriented parameters (including TypeRawData and unmodeled types),
-// parameters lacking a CodeSegment, unreferenced parameters covering unowned bytes, unproven
+// unknown-width or unaligned byte-oriented parameters (including unowned TypeRawData, unmodeled
+// types, >6-byte integers, and unproven packed TypeTime units/widths), parameters lacking a
+// CodeSegment, unreferenced parameters covering unowned bytes, unproven
 // DownloadInvisibleParameters/MinEtsVersion combinations with unowned declared parameters, or a
 // non-zero Fill on a filled allocation with unowned declared parameter bytes are refused: no capture
 // shows them.
+const PROVEN_PACKED_TIME_BITS: Record<string, number> = {
+  PackedDaysHoursMinutesAndSeconds: 24,
+  PackedMinutesSecondsAndMilliseconds: 24,
+  PackedSecondsAndMilliseconds: 16,
+};
+
 export function fullDownloadImageCoverage(
   app: AppConfig,
   owned: ReadonlyArray<number>,
@@ -359,56 +366,101 @@ function datalessImageCoverage(
   const backgroundCovered = option === "Background" || (option === undefined && major !== undefined && major < 5);
   const referencedParams = new Set<string>();
   for (const r of app.refs.values()) if (!r.moduleDefId) referencedParams.add(r.paramId);
+  const allOwned = (from: number, to: number): boolean => {
+    for (let at = from; at < to; at++) if (!owned[at]) return false;
+    return true;
+  };
+
+  // On unproven option paths (!backgroundCovered), defer per-parameter refusals until we know
+  // whether any normal declared parameter is already unowned (in which case the option refusal
+  // itself is the primary reason). Under backgroundCovered, refuse immediately on the first hit.
+  let firstParamRefusal: ProductError | undefined;
+  const recordRefusal = (message: string) => {
+    const err = new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", message);
+    if (backgroundCovered) throw err;
+    firstParamRefusal ??= err;
+  };
 
   const out = [...owned];
   for (const p of app.params.values()) {
     if (p.moduleDefId) {
       if ((p.hasMemory || p.offset !== undefined) && (!p.codeSegment || p.codeSegment === seg.id)) {
         const mode = backgroundCovered ? "dataless background image coverage" : "dataless image coverage";
-        throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares module parameter ${p.id}; no ETS capture shows ${mode} with module parameters, refusing to guess which bytes ETS writes`);
+        recordRefusal(`segment ${seg.id} has no <Data> and declares module parameter ${p.id}; no ETS capture shows ${mode} with module parameters, refusing to guess which bytes ETS writes`);
       }
       continue;
     }
     if (!p.hasMemory && p.offset === undefined) continue;
     if (!p.codeSegment) {
-      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares memory parameter ${p.id} with no CodeSegment; refusing to guess its image coverage`);
+      recordRefusal(`segment ${seg.id} has no <Data> and declares memory parameter ${p.id} with no CodeSegment; refusing to guess its image coverage`);
+      continue;
     }
     if (p.codeSegment !== seg.id) continue;
     const bitOffset = p.bitOffset ?? 0;
     if (p.offset === undefined || !Number.isInteger(p.offset) || p.offset < 0 || !Number.isInteger(bitOffset) || bitOffset < 0) {
-      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with invalid memory offset ${String(p.offset)}:${String(p.bitOffset)}; refusing to guess its image coverage`);
+      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with invalid memory offset ${String(p.offset)}:${String(p.bitOffset)}; refusing to guess its image coverage`);
+      continue;
     }
     const t = app.types.get(p.typeId);
+    if (t?.kind === "TypeRawData") {
+      // A TypeRawData whose entire reserved span (4 + MaxSize) is already owned adds no unowned bytes.
+      if (bitOffset === 0 && validRawMaxSize(t.maxSize) && p.offset + 4 + t.maxSize <= out.length && allOwned(p.offset, p.offset + 4 + t.maxSize)) {
+        continue;
+      }
+      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t.kind}); refusing to guess its image coverage`);
+      continue;
+    }
+    const isPackedTime = t?.kind === "TypeTime" && !!t.unit?.startsWith("Packed");
     const bits = t?.kind === "TypeColor"
       ? colorBits(app, p.typeId)
-      : t && t.base !== "Other" && t.base !== "RawData" && Number.isInteger(t.sizeInBit) && t.sizeInBit > 0
+      : t && t.base !== "Other" && Number.isInteger(t.sizeInBit) && t.sizeInBit > 0
         ? t.sizeInBit
         : undefined;
     if (bits === undefined) {
-      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t?.kind ?? "missing type"}); refusing to guess its image coverage`);
+      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t?.kind ?? "missing type"}); refusing to guess its image coverage`);
+      continue;
     }
-    const byteOriented = t!.kind === "TypeColor" || t!.base === "Text" || t!.base === "IPAddress" || t!.base === "Float" || t!.base === "BinaryValue" || (t!.kind === "TypeTime" && !!t!.unit?.startsWith("Packed"));
+    if (isPackedTime) {
+      if (bitOffset !== 0 || PROVEN_PACKED_TIME_BITS[t!.unit!] !== bits) {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares packed TypeTime parameter ${p.id} (${t!.unit}, ${bits} bits at bit offset ${bitOffset}); no ETS capture shows this packed time layout, refusing to guess its image coverage`);
+        continue;
+      }
+    } else if (t!.base === "Float" && bits !== 16 && bits !== 32) {
+      recordRefusal(`segment ${seg.id} has no <Data> and declares float parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
+      continue;
+    } else if (t!.base === "IPAddress" && bits !== 32) {
+      recordRefusal(`segment ${seg.id} has no <Data> and declares IP address parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
+      continue;
+    }
+    const byteOriented = t!.kind === "TypeColor" || t!.base === "Text" || t!.base === "IPAddress" || t!.base === "Float" || t!.base === "BinaryValue" || isPackedTime;
     if (byteOriented && (bitOffset !== 0 || bits % 8 !== 0)) {
-      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares byte-oriented parameter ${p.id} (${t!.kind}) with ${bits} bits at bit offset ${bitOffset}; no ETS capture shows unaligned byte-oriented parameters, refusing to guess its image coverage`);
+      recordRefusal(`segment ${seg.id} has no <Data> and declares byte-oriented parameter ${p.id} (${t!.kind}) with ${bits} bits at bit offset ${bitOffset}; no ETS capture shows unaligned byte-oriented parameters, refusing to guess its image coverage`);
+      continue;
     }
+    const isIntCoded = t!.base === "Number" || t!.base === "Value" || (t!.kind === "TypeTime" && !isPackedTime);
     const first = Math.floor(bitOffset / 8);
     const span = byteWidth(bits, bitOffset);
-    if (p.offset + span > out.length) {
-      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} reaching offset ${p.offset + span} past ${out.length} bytes; refusing to guess its image coverage`);
+    if (isIntCoded && span > MAX_INT_BYTES) {
+      recordRefusal(`segment ${seg.id} has no <Data> and declares integer parameter ${p.id} spanning ${span} bytes (> ${MAX_INT_BYTES}); relativeSegmentTarget skips >6-byte integers and no ETS capture shows their dataless background coverage, refusing to guess`);
+      continue;
     }
-    if (!referencedParams.has(p.id)) {
-      for (let b = first; b < span; b++) {
-        if (!owned[p.offset + b]) {
-          throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with no ParameterRef; no ETS capture shows whether an unreferenced parameter is in ETS's image, refusing to guess`);
-        }
-      }
+    if (p.offset + span > out.length) {
+      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} reaching offset ${p.offset + span} past ${out.length} bytes; refusing to guess its image coverage`);
+      continue;
+    }
+    if (!referencedParams.has(p.id) && !allOwned(p.offset + first, p.offset + span)) {
+      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with no ParameterRef; no ETS capture shows whether an unreferenced parameter is in ETS's image, refusing to guess`);
+      continue;
     }
     for (let b = first; b < span; b++) if (!out[p.offset + b]) out[p.offset + b] = 0xff;
   }
   const hasUnownedDeclared = out.some((v, i) => v !== 0 && !owned[i]);
   if (!backgroundCovered) {
-    if (!hasUnownedDeclared) return [...owned];
-    throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> with ${declaredHiddenOptions(app)}; no ETS capture shows whether unowned declared parameter bytes are in ETS's image, refusing to guess`);
+    if (hasUnownedDeclared) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> with ${declaredHiddenOptions(app)}; no ETS capture shows whether unowned declared parameter bytes are in ETS's image, refusing to guess`);
+    }
+    if (firstParamRefusal) throw firstParamRefusal;
+    return [...owned];
   }
   if (fillByte !== undefined && (fillByte & 0xff) !== 0 && hasUnownedDeclared) {
     throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and allocates filled with Fill=0x${(fillByte & 0xff).toString(16).padStart(2, "0")} under background image coverage; no ETS capture shows whether unowned declared parameter bytes hold 0x00 or the fill byte, refusing to guess`);
