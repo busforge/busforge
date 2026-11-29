@@ -116,14 +116,13 @@ depends on is hardware-proven.
   captures prove it (written at default without `DownloadInvisibleParameters` from `MinEtsVersion` 5,
   kept at template for rejected branches under `DownloadInvisibleParameters="None"`, refused for
   unproven combinations such as unrejected `"None"`, `"Background"`, `MinEtsVersion` below 5,
-  `LegacyPatchAlways`, or `Access="None"` outside rejected `"None"`). Idle unions in module instances
-  remain unowned because no capture covers them yet.
-- **Hidden parameters in modular System B applications under `MinEtsVersion >= 5.0`.** Open gaps:
-  (1) `inModuleRegion()` currently collapses all `BaseOffset` allocators of a module instance into one
-  `[min, max]` span, suppressing inactive static parameter defaults sitting between two disjoint
-  allocators; (2) inactive non-union module-instance (`…_MI-…`) parameters are skipped even when
-  `hiddenParameterRule()` returns `"default"` (`MinEtsVersion >= 5.0` with no
-  `DownloadInvisibleParameters`), whereas ETS writes their defaults.
+  `LegacyPatchAlways`, or `Access="None"` outside rejected `"None"`). Inactive non-union
+  module-instance parameters similarly follow their ETS-proven rules (written at default on System B
+  without `DownloadInvisibleParameters` from `MinEtsVersion` 5 for user-facing parameters, kept at
+  template under System B `"None"` untaken choose branches and `"Background"` rejected branches and
+  System 7 `"Background"`, refused for unproven combinations such as `Access="None"` without the
+  option, `LegacyPatchAlways`, `TypeColor`, `TypeRawData`, or `MinEtsVersion` below 5). Idle unions
+  in module instances remain unowned because no capture covers them yet.
 - **Dataless System B segment image coverage across active `<Union>` tails.** On a dataless
   `RelativeSegment` with `Fill="0"` and `DownloadInvisibleParameters="Background"`, ETS's image covers
   the full parameter/union span so fill gaps shorter than 31 bytes (including inactive tail bytes of

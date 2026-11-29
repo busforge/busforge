@@ -258,11 +258,15 @@ export interface DeviceConfigBuild extends DeviceConfigView {
   // internal parameters, which ETS writes to the memory image even though they are
   // hidden from the UI; the image build needs them. See buildDeviceConfig.
   imageValues: Map<string, string>;
-  // The top-level ParameterRefs every placement of which lies in a branch of a choose the image
-  // pass evaluated and did not take. A choose on an unset Merker or an unplaced, unstored
-  // parameter whose tests are skipped (chooseSkipsTests) evaluates nothing, so what it gates is
-  // not in here; neither is a ref placed nowhere.
+  // The ParameterRefs (top-level and module-instance) every placement of which lies in a branch
+  // of a choose the image pass evaluated and did not take. A choose on an unset Merker or an
+  // unplaced, unstored parameter whose tests are skipped (chooseSkipsTests) evaluates nothing,
+  // so what it gates is not in here; neither is a ref placed nowhere.
   rejectedRefs: Set<string>;
+  // The ParameterRefs (top-level and module-instance) every placement of which lies in an untaken
+  // branch of a choose (evaluated or skipped). Superset of `rejectedRefs`; excludes active refs
+  // and refs placed nowhere in the dynamic tree.
+  untakenRefs: Set<string>;
   // Resolved com-objects reached in the active dynamic tree, keyed by resolved object
   // number. Unlike `blocks` this INCLUDES com-objects inside Access="None" blocks (hidden
   // from the UI but still present in the device's com-object table / L3) and per-instance
@@ -445,6 +449,8 @@ export function buildDeviceConfig(
   const imageInput = (b: DeviceConfigBuild) => [
     [...b.imageValues].filter(([r]) => reaches(r)).sort((x, y) => byId(x[0], y[0])),
     [...b.rejectedRefs].filter(reaches).sort(byId),
+    [...b.untakenRefs].filter(reaches).sort(byId),
+    [...b.modulesReached].sort(byId),
   ];
   if (same(imageInput(taken.build), imageInput(skipped))) return taken.build;
   return { ...taken.build, otherReading: skipped, unsettledChooses };
@@ -946,7 +952,7 @@ function buildDeviceConfigReading(
   const imgCollect = (nodes: DynNode[], scope: Scope) => {
     for (const n of nodes) {
       switch (n.kind) {
-        case "paramRef": { if (scope === TOP) place(n.refId, false); const v = resolve(n.refId, scope, imgEnv); if (v !== undefined) imageValues.set(scope.rewrite(n.refId), v); break; }
+        case "paramRef": { place(scope.rewrite(n.refId), false, false); const v = resolve(n.refId, scope, imgEnv); if (v !== undefined) imageValues.set(scope.rewrite(n.refId), v); break; }
         // Record EVERY reached com-object (active branches, descending into Access="None"
         // blocks, per module instance) with its resolved flags, so the com-object-table
         // build sees hidden objects' flags too. Keyed by resolved number; a later active
@@ -972,10 +978,8 @@ function buildDeviceConfigReading(
         }
         case "choose": {
           const taken = selectWhens(n.paramRefId, n.whens, scope, imgEnv);
-          if (scope === TOP) {
-            const evaluated = !isChooseSkipped(chooseCtx, n.paramRefId, scope.rewrite, imgEnv) && resolve(n.paramRefId, scope, imgEnv) !== undefined;
-            for (const w of n.whens) if (!taken.includes(w)) placements(w.children, evaluated);
-          }
+          const evaluated = !isChooseSkipped(chooseCtx, n.paramRefId, scope.rewrite, imgEnv) && resolve(n.paramRefId, scope, imgEnv) !== undefined;
+          for (const w of n.whens) if (!taken.includes(w)) placements(w.children, evaluated, scope);
           for (const w of taken) imgCollect(w.children, scope);
           break;
         }
@@ -995,20 +999,30 @@ function buildDeviceConfigReading(
       }
     }
   };
-  // Each top-level ParameterRef's placements: reached, or in a branch not taken (rejected when its
-  // choose was evaluated). Everything inside a branch not taken counts as that branch.
+  // Each ParameterRef's placements (top-level and module-instance): reached, or in a branch not
+  // taken (rejected when its choose was evaluated, untaken whether evaluated or skipped).
+  // Everything inside a branch not taken counts as that branch.
   const placedRejected = new Map<string, boolean>();
-  const place = (refId: string, rejected: boolean) => placedRejected.set(refId, (placedRejected.get(refId) ?? true) && rejected);
-  const placements = (nodes: DynNode[], rejected: boolean) => {
+  const placedUntaken = new Map<string, boolean>();
+  const place = (refId: string, rejected: boolean, untaken: boolean) => {
+    placedRejected.set(refId, (placedRejected.get(refId) ?? true) && rejected);
+    placedUntaken.set(refId, (placedUntaken.get(refId) ?? true) && untaken);
+  };
+  const placements = (nodes: DynNode[], rejected: boolean, scope: Scope) => {
     for (const n of nodes) {
-      if (n.kind === "paramRef") place(n.refId, rejected);
-      else if (n.kind === "container") { if (!isSkippedRepeat(n)) placements(n.children, rejected); }
-      else if (n.kind === "block") placements(n.children, rejected);
-      else if (n.kind === "choose") for (const w of n.whens) placements(w.children, rejected);
+      if (n.kind === "paramRef") place(scope.rewrite(n.refId), rejected, true);
+      else if (n.kind === "container") { if (!isSkippedRepeat(n)) placements(n.children, rejected, scope); }
+      else if (n.kind === "block") placements(n.children, rejected, scope);
+      else if (n.kind === "choose") for (const w of n.whens) placements(w.children, rejected, scope);
+      else if (n.kind === "module") {
+        const def = app.moduleDefs.get(n.refId);
+        if (def) for (const inst of instancesFor(n.id)) placements(def.dynamic, rejected, makeScope(n.refId, def, inst));
+      }
     }
   };
   imgCollect(app.dynamic, TOP);
   const rejectedRefs = new Set([...placedRejected].filter(([, rejected]) => rejected).map(([r]) => r));
+  const untakenRefs = new Set([...placedUntaken].filter(([, untaken]) => untaken).map(([r]) => r));
 
   // Declared com-object bounds:
   // - `maxDeclaredComObject`: the highest com-object number across flat `<ComObjectTable>`
@@ -1095,7 +1109,7 @@ function buildDeviceConfigReading(
     throw new ProductError("CONFIG_VIEW_INCOMPLETE", `the configuration view does not match the active communication objects (not listed: ${unlisted.slice(0, 10).join(", ") || "none"}; listed but inactive: ${inactive.slice(0, 10).join(", ") || "none"}); their links would be lost`);
   }
 
-  const build: DeviceConfigBuild = { blocks, hasModules: app.hasModules, dca: app.dca, imageValues, rejectedRefs, imageComObjects, maxComObjectNumber, maxDeclaredComObject, modulesReached, moduleInstances: instances, paramValue: (refId) => resolve(refId, TOP) };
+  const build: DeviceConfigBuild = { blocks, hasModules: app.hasModules, dca: app.dca, imageValues, rejectedRefs, untakenRefs, imageComObjects, maxComObjectNumber, maxDeclaredComObject, modulesReached, moduleInstances: instances, paramValue: (refId) => resolve(refId, TOP) };
   if (!moduleInstances.length) refuseUnreachedInstances(app, build, instances);
   return { build, unsettled: chooseCtx.unsettled.size ? chooseCtx.unsettled : everUnsettled };
 }

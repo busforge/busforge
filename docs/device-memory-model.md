@@ -308,18 +308,33 @@ that preserves a working device and one that corrupts a channel.
   default when inactive where [R14](load-procedures.md#the-rules-by-level) has ETS write the
   default.** ETS writes every such default and the device holds it: without this fallback, a freshly
   ETS-flashed power supply misses 51 bytes of its image.
-- **A `<Union>` member or a module-instance (`…_MI-…`) parameter is owned only when it is the
-  ACTIVE branch.** Overlapping branches must not all be written. For a top-level `<Union>` with no
-  active member on System B, ETS writes its user-facing `DefaultUnionParameter` when
-  `DownloadInvisibleParameters` is unset and `MinEtsVersion` is 5 or later, and keeps the `<Data>`
-  template unowned under `DownloadInvisibleParameters="None"` when every `ParameterRef` of that
-  `DefaultUnionParameter` lies in a rejected branch (for both user-facing and `Access="None"`
-  members); every other combination (unrejected under `"None"`, `"Background"`, `MinEtsVersion`
-  below 5 or unset, `LegacyPatchAlways`, or `Access="None"` / `TypeRawData` outside rejected
-  `"None"`) refuses (`PARAM_HIDDEN_UNSUPPORTED`) where default and template differ. Open gap
-  against ETS captures: under `MinEtsVersion` 5 or later without `DownloadInvisibleParameters`, ETS
-  writes inactive non-union module-instance parameters at their defaults (see
-  [roadmap.md](roadmap.md)).
+- **A `<Union>` member is owned only when it is the ACTIVE branch, and a top-level idle `<Union>`
+  follows its ETS-proven `DefaultUnionParameter` rules.** Overlapping branches must not all be
+  written. For a top-level `<Union>` with no active member on System B, ETS writes its user-facing
+  `DefaultUnionParameter` when `DownloadInvisibleParameters` is unset and `MinEtsVersion` is 5 or
+  later, and keeps the `<Data>` template unowned under `DownloadInvisibleParameters="None"` when
+  every `ParameterRef` of that `DefaultUnionParameter` lies in a rejected branch (for both
+  user-facing and `Access="None"` members); every other combination (unrejected under `"None"`,
+  `"Background"`, `MinEtsVersion` below 5 or unset, `LegacyPatchAlways`, or `Access="None"` /
+  `TypeRawData` outside rejected `"None"`) refuses (`PARAM_HIDDEN_UNSUPPORTED`) where default and
+  template differ. Idle unions inside module instances stay unowned (see [roadmap.md](roadmap.md)).
+- **A non-union module-instance (`…_MI-…`) parameter is owned at its effective value when ACTIVE,
+  and when inactive (in a reached module instance) follows [R14](load-procedures.md#the-rules-by-level)
+  where ETS captures prove it.** On System B without `DownloadInvisibleParameters` and with
+  `MinEtsVersion` 5 or later, ETS writes inactive user-facing non-union module-instance parameters
+  (without `LegacyPatchAlways`, `TypeRawData`, or `TypeColor`) at their declared `Parameter/@Value`
+  default (applying `BaseValue` where declared), and Busforge owns and writes them after active
+  parameters so active bits always win and conflicting defaults on shared bits refuse. Under System
+  B `DownloadInvisibleParameters="None"` (every placement in an untaken `<choose>` branch, whether
+  evaluated or skipped), System B `DownloadInvisibleParameters="Background"` (every placement in a
+  rejected `<choose>` branch), and System 7 `DownloadInvisibleParameters="Background"`, ETS keeps
+  the segment template unowned for both user-facing and `Access="None"` non-`LegacyPatchAlways`
+  module-instance parameters. Every other combination (including `Access="None"` without
+  `DownloadInvisibleParameters`, `LegacyPatchAlways`, unplaced module-instance parameters under
+  `"None"`, unrejected ones under `"Background"`, `MinEtsVersion` below 5 or unset, and System 7
+  outside `"Background"`) refuses (`PARAM_HIDDEN_UNSUPPORTED`) where default and template differ,
+  and read-back records such refs in `hiddenRefused`. Parameters of unreached module instances
+  carried over from an imported project stay unowned.
 - **An inactive `Access="None"` plain parameter follows [R14](load-procedures.md#the-rules-by-level)
   where ETS captures prove it, and refuses (`PARAM_HIDDEN_UNSUPPORTED`) otherwise.** On System B
   without `DownloadInvisibleParameters` and with `MinEtsVersion` 5 or later, ETS writes inactive
@@ -356,11 +371,14 @@ that preserves a working device and one that corrupts a channel.
 - **A displaced channel variant is not owned.** A channel configured as a module occupies the
   memory of the simple-channel variant. The top-level variant's parameters still parse and
   still carry an offset there, but the memory belongs to the module instance, so an inactive
-  top-level parameter whose offset falls inside an active module region must not be written.
-  Owning it would push a default into channel memory. Open gap: Busforge currently computes one
-  `[min, max]` span per module instance across all of its `BaseOffset` allocators; when a module
-  uses two disjoint allocators with static parameters between them, inactive static defaults in
-  that gap are wrongly suppressed (see [roadmap.md](roadmap.md)).
+  top-level parameter lying wholly inside reached module regions must not be written. Owning it
+  would push a default into channel memory. Module regions are tracked per `(reached module
+  instance, BaseOffset argument)` span (and per individual parameter byte range for fixed-offset
+  module parameters without a `BaseOffset`), so when a module uses disjoint `BaseOffset`
+  allocators, inactive static parameters sitting in the gap between those allocators are outside
+  every module region and follow [R14](load-procedures.md#the-rules-by-level) normally. A top-level
+  parameter that only partially straddles a module-region boundary refuses
+  (`PARAM_HIDDEN_UNSUPPORTED`) where any byte outside module regions differs from the template.
 
 Consequence and scope: re-configuring an already-commissioned device is safe, because the
 ETS-computed regions are preserved. A first-time commissioning of a complex module device

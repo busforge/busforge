@@ -724,7 +724,12 @@ changed between the two configurations and which ETS wrote:
 Busforge follows the same rules. The System B parameter flash owns the idle unions' defaults
 where ETS writes them (top-level user-facing `DefaultUnionParameter` without
 `DownloadInvisibleParameters` from `MinEtsVersion` 5; rejected branches under `"None"` stay at the
-template) and writes only the bytes holding an owned bit, each read back as it is written. It relies on
+template), as well as inactive user-facing non-union module-instance defaults under
+`MinEtsVersion` 5 or later without `DownloadInvisibleParameters` (keeping module-instance
+parameters at the template under `"None"` untaken choose branches and `"Background"` rejected
+branches, and bounding displaced-channel suppression per `(instance, BaseOffset)` allocator so
+static defaults in gaps between disjoint allocators stay owned), and writes only the bytes holding
+an owned bit, each read back as it is written. It relies on
 the device keeping the rest across the reallocation, as ETS does, only while the segment stays at
 its old address; if the allocation moves it, the whole image is written. Its final read-back
 checks every byte of the segment against the image or against the read before the flash. The

@@ -1,4 +1,4 @@
-import { effectiveParamDefault, isSubModuleInstance, resolveParamRef, sameParamValue, type AppConfig, type CfgParamRef, type DynNode, type ModuleInstance } from "./appconfig.ts";
+import { isSubModuleInstance, moduleInstanceArgLookup, moduleInstanceForRef, resolveParamDefault, resolveParamRef, sameParamValue, type AppConfig, type CfgParam, type CfgParamRef, type DynNode, type ModuleInstance } from "./appconfig.ts";
 import { toAppModel, type Param, type ParamType } from "./application.ts";
 import { buildDeviceConfig, decodeTextEntities, isSkippedRepeat, readingsOf, refuseUnreachedInstances, unsettledDefaultRefusal, type DeviceConfigBuild } from "./config.ts";
 import { resolveModuleInstances } from "./modules.ts";
@@ -315,7 +315,11 @@ function absoluteSegmentTargets(
   const treeOrder = treeOrderOf(app, active);
   // The parameters an active ref places: another ref of theirs is not a hidden parameter.
   const shown = new Set([...active.keys()].map((r) => model.refs.get(r)?.paramId));
-  const hiddenRules = hiddenRulesOf(app, model.refs.values(), view.rejectedRefs, shown);
+  const hiddenRules = hiddenRulesOf(app, model.refs.values(), view.rejectedRefs, view.untakenRefs, shown);
+
+  // Only module instances whose <Module> node the configuration actually reaches participate in
+  // hidden-parameter checks: an unreached imported instance must neither refuse nor taint read-back.
+  const reachedInstIds = new Set(instances.filter((mi) => view.modulesReached.has(`${app.id}_${mi.refId}`)).map((mi) => mi.id));
 
   // Which absolute segments do <Memory> parameters target?
   const bySeg = new Map(app.absoluteSegments.map((s) => [s.id, s]));
@@ -356,11 +360,15 @@ function absoluteSegmentTargets(
     const unionWrites: UnionWrites = new Map();
     const contested = opts.textRefusals === "skip" ? new Array<number>(seg.size).fill(0) : null;
     // The parameters the configuration does not show, decided once every active one is written.
-    const unshown: { refId: string; param: Param; type: ParamType; bits: number; plain: boolean; value?: string; accessNone: boolean }[] = [];
+    const unshown: { refId: string; param: Param; cfgParam: CfgParam; type: ParamType; bits: number; plain: boolean; accessNone: boolean }[] = [];
     for (const ref of model.refs.values()) {
       const param = model.params.get(ref.paramId);
       if (!param || param.codeSegment !== segId || param.offset === undefined) continue;
       const v = active.get(ref.id);
+      const isModule = INSTANCE.test(ref.id);
+      const refInst = isModule ? moduleInstanceForRef(app, ref.id, instances) : undefined;
+      const isReachedModule = isModule && !!refInst && reachedInstIds.has(refInst.id);
+      if (isModule && !isReachedModule && v === undefined) continue;
       const type = model.types.get(param.typeId);
       const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
       if (sized) markOwned(v === undefined ? hidden : placed, [], param.offset, param.bitOffset, type!.sizeInBit, seg.size, false);
@@ -368,9 +376,8 @@ function absoluteSegmentTargets(
       // A module instance's parameter and ref are the ModuleDef's, with the instance in their ids.
       const cfgParam = app.params.get(ref.paramId.replace(INSTANCE, "")), cfgRef = app.refs.get(ref.id.replace(INSTANCE, ""));
       if (v === undefined && type && cfgParam && !shown.has(ref.paramId)) {
-        const plain = (sized || type.base === "Time") && type.base !== "Color" && type.base !== "Text" && type.base !== "RawData" && !cfgParam.union && !INSTANCE.test(ref.id);
-        const defVal = cfgParam.baseValueArg !== undefined ? effectiveParamDefault(app, ref.id, instances) : (param.value ?? cfgParam.value);
-        unshown.push({ refId: ref.id, param, type, bits, plain, value: defVal, accessNone: isAccessNone(cfgParam, cfgRef) });
+        const plain = (sized || type.base === "Time") && type.base !== "Color" && type.base !== "Text" && type.base !== "RawData" && !cfgParam.union && !isModule;
+        unshown.push({ refId: ref.id, param, cfgParam, type, bits, plain, accessNone: isAccessNone(cfgParam, cfgRef) });
       }
       // An active parameter's bits, and those of one a <ParameterCalculation> sets (ETS computes it, Busforge
       // does not), are not the image's <Data> to write.
@@ -452,11 +459,24 @@ function absoluteSegmentTargets(
       const rule = hiddenRules.get(u.param.id)!;
       const ov = bitOverlap(activeBits, u.param, u.bits);
       if (rule === "template" || ov.kind === "full") continue;
+      let uValue: string | undefined;
+      try {
+        uValue = hiddenParamDefault(app, u.refId, u.param, u.cfgParam, instances);
+      } catch (e) {
+        if (opts.textRefusals === "skip" && e instanceof ProductError && e.code === "MODULE_ARG_UNRESOLVED") {
+          hiddenRefused.add(u.refId);
+          if (u.param.offset !== undefined && Number.isFinite(u.bits) && u.bits > 0) {
+            for (let i = 0; i < seg.size; i++) skippedHidden[i] |= ov.mine[i] & ~activeBits[i];
+          }
+          continue;
+        }
+        throw e;
+      }
       let written: Buffer | null;
-      if (rule === "default" && u.plain && u.type.base === "Time" && u.param.offset !== undefined && u.value !== undefined) {
+      if (rule === "default" && u.plain && u.type.base === "Time" && u.param.offset !== undefined && uValue !== undefined) {
         const trial = Buffer.from(img);
         try {
-          written = encode(trial, u.param.offset, u.param.bitOffset ?? 0, u.type, u.value) ? trial : null;
+          written = encode(trial, u.param.offset, u.param.bitOffset ?? 0, u.type, uValue) ? trial : null;
         } catch (e) {
           if (opts.textRefusals === "skip" && e instanceof ProductError) {
             refused.add(u.refId);
@@ -468,7 +488,7 @@ function absoluteSegmentTargets(
           throw e;
         }
       } else {
-        written = u.type.base === "Color" || u.type.base === "RawData" ? null : withValue(img, u.param, u.type, u.value);
+        written = u.type.base === "Color" || u.type.base === "RawData" ? null : withValue(img, u.param, u.type, uValue);
       }
       if (ov.kind === "none" && rule === "default" && u.plain && written && !holdsBits(defaulted, u.param, u.bits)) {
         written.copy(img);
@@ -516,22 +536,31 @@ function absoluteSegmentTargets(
 //    inactive, its parameter default where hiddenParameterRule has ETS write it (PSU M-0162
 //    read-back: full-image byte-match only with the default fallback; gating it off
 //    regressed 51 bytes), else not owned.
-//  - A <Union> member or a module-instance (…_MI-…) parameter: OWNED only when ACTIVE
-//    (present in the visibility-resolved image set). Union members overlap one region,
-//    so only the selected branch may be written; an inactive branch must keep the
-//    device byte. The Theben MIX 2 "Objektlink" unions are Access="None" BinaryValue
-//    members, one per module type, chosen in a hidden parameter block by the slot's
-//    module type: the active one is owned and writes its enumeration's bytes, as ETS's
-//    image holds them (ETS captures of all three MIX 2 products).
+//  - A <Union> member: OWNED only when ACTIVE (or top-level idle DefaultUnionParameter where
+//    ETS captures prove it). Union members overlap one region, so only the selected branch may be
+//    written; an inactive branch must keep the device byte. The Theben MIX 2 "Objektlink" unions
+//    are Access="None" BinaryValue members, one per module type, chosen in a hidden parameter block
+//    by the slot's module type: the active one is owned and writes its enumeration's bytes, as
+//    ETS's image holds them (ETS captures of all three MIX 2 products).
+//  - A non-union module-instance (…_MI-…) parameter: OWNED at its effective value when ACTIVE;
+//    when inactive (in a reached module instance), follows hiddenParameterRule (owned at its
+//    parameter/BaseValue default under System B without DownloadInvisibleParameters from
+//    MinEtsVersion 5 for user-facing parameters; kept at the template unowned under System B
+//    "None" in untaken choose branches, System B "Background" in rejected branches, and System 7
+//    "Background"; refused where unproven and default differs from template). Parameters of
+//    unreached module instances stay unowned.
 //  - LegacyPatchAlways params: owned like any other. ETS writes their value over the <Data> byte
 //    (MDT BE-02001.02 captures; Theben MIX devices programmed by ETS hold the values, not <Data>).
 //  - A plain top-level param that is INACTIVE and whose memory falls inside an active
-//    module instance's region: NOT owned. That byte belongs to the channel the module
+//    module instance's allocator region (per (instance, BaseOffset) span, or exact fixed-offset
+//    module parameter bytes): NOT owned. That byte belongs to the channel the module
 //    placed there; the top-level param is the displaced channel variant (e.g. the relay
 //    "Sammelrueckmeldung" params overlapping a channel configured as a JME blind module).
 //    ETS writes the module's value, not the inactive variant's default; owning it would
 //    push that default into the channel memory. Hardware-mapped on HMG 6T (offsets 617,
 //    1129 are the inactive "Zeit fuer zykl. Senden" param sitting in MD-12/MD-6 regions).
+//    Static parameters sitting in the gap between two disjoint BaseOffset allocators of one
+//    module instance are outside every allocator span and follow hiddenParameterRule normally.
 // Ownership is gated on encode() ACTUALLY writing, exactly like the absolute path, so a
 // type the codec does not represent (or a malformed value) claims no bytes.
 // `verify` mirrors DeviceSegmentTarget.verify: owned bytes minus Access="None" device-internal
@@ -562,19 +591,51 @@ function absoluteSegmentTargets(
 //    (ETS captures).
 //  - System 7, no option: for user-facing parameters, the default from MinEtsVersion 5 (`syn-s7-hidden-default`,
 //    6.0) and the template at 4 (`syn-s7-hidden-default-ets4`, `-p11`, 4.0); Access="None" refuses.
+//  - Module-instance (…_MI-…) non-union parameters:
+//    - System B, no option, MinEtsVersion 5 or later, user-facing (non-Access="None", non-LegacyPatchAlways):
+//      the default (M-0233_A-0002-01-F1F8: 98 inactive module-instance defaults across MI-1 and MI-2).
+//    - System B, "None", non-LegacyPatchAlways, every placement in an untaken choose branch (evaluated or skipped,
+//      user-facing or Access="None"): the template (Theben MIX 2 including skipped Merker chooses, Jung 400021SE,
+//      Siemens/ABB 20DE/20DF/3031 including skipped unplaced-ref chooses).
+//    - System B, "Background", non-LegacyPatchAlways, every placement in a rejected branch (user-facing or Access="None"):
+//      the template (VIMAR 01506 M-002C_A-05E2-10-FC64, MDT M-0083_A-0007-23-78E9, M-0083_A-0004-32-A137, M-02C0_A-0001-11-ADD1).
+//    - System 7, "Background", non-LegacyPatchAlways (user-facing or Access="None"): the template (MDT M-0083_A-0006/0008/00B4/00B6).
+//    - Every other module-instance combination (Access="None" without option, LegacyPatchAlways, unplaced under "None",
+//      unrejected under "Background", MinEtsVersion below 5 or unset, System 7 without "Background"): refused.
 // Conservative Access="None" check for hidden-parameter rules: either Parameter/@Access="None" or
 // ParameterRef/@Access="None" marks the ref as Access="None", so mixed Parameter/@Access="None" +
 // ParameterRef/@Access="ReadWrite" stays refused on unproven combinations.
 const isAccessNone = (param?: { access?: string }, ref?: { access?: string }): boolean =>
   param?.access === "None" || ref?.access === "None";
 export type HiddenWrite = "default" | "template" | { refuse: string };
-export function hiddenParameterRule(app: AppConfig, p: { rejected: boolean; patchAlways: boolean; accessNone: boolean }): HiddenWrite {
+export function hiddenParameterRule(
+  app: AppConfig,
+  p: { rejected: boolean; patchAlways: boolean; accessNone: boolean; moduleInstance?: boolean; untaken?: boolean },
+): HiddenWrite {
   const family = maskInfo(app.mask).family;
   const option = app.downloadInvisibleParameters;
   const minEts = /^\s*(\d+)/.exec(app.minEtsVersion ?? "")?.[1];
   const major = minEts === undefined ? undefined : Number(minEts);
   const declared = `DownloadInvisibleParameters ${option === undefined ? "not declared" : `"${option}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
   const refuse = (what: string): HiddenWrite => ({ refuse: `no ETS download shows whether ETS writes ${what} at its default on ${family} with ${declared}` });
+  if (p.moduleInstance) {
+    if (family === "system-b") {
+      if (p.patchAlways) return refuse('a hidden module-instance LegacyPatchAlways parameter');
+      if (option === undefined) {
+        if (major !== undefined && major >= 5) return p.accessNone ? refuse('a hidden Access="None" module-instance parameter') : "default";
+        return refuse("a hidden module-instance parameter");
+      }
+      if (option === "None" && (p.rejected || p.untaken)) return "template";
+      if (option === "Background" && p.rejected) return "template";
+      return refuse("a hidden module-instance parameter");
+    }
+    if (family === "system-7") {
+      if (p.patchAlways) return refuse('a hidden module-instance LegacyPatchAlways parameter');
+      if (option === "Background") return "template";
+      return refuse("a hidden module-instance parameter");
+    }
+    return refuse("a hidden module-instance parameter");
+  }
   if (family === "system-b") {
     if (p.patchAlways) {
       if (p.accessNone) return refuse('a hidden Access="None" LegacyPatchAlways parameter');
@@ -603,19 +664,27 @@ export function hiddenParameterRule(app: AppConfig, p: { rejected: boolean; patc
 // The rule of each parameter no active ref places, by its id in the image model, over all its refs: refs it
 // decides differently for refuse.
 const INSTANCE = /_M-\d+_MI-\d+/;
-function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: string }>, rejectedRefs: Set<string>, shown: Set<string | undefined>): Map<string, HiddenWrite> {
+function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: string }>, rejectedRefs: Set<string>, untakenRefs: Set<string>, shown: Set<string | undefined>): Map<string, HiddenWrite> {
   const out = new Map<string, HiddenWrite>();
   for (const ref of refs) {
-    const p = app.params.get(ref.paramId.replace(INSTANCE, ""));
+    const isModule = INSTANCE.test(ref.id);
+    const p = app.params.get(isModule ? ref.paramId.replace(INSTANCE, "") : ref.paramId);
     if (!p || shown.has(ref.paramId)) continue;
-    const r = app.refs.get(ref.id.replace(INSTANCE, ""));
+    const r = app.refs.get(isModule ? ref.id.replace(INSTANCE, "") : ref.id);
     const accessNone = isAccessNone(p, r);
-    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), patchAlways: !!p.patchAlways, accessNone });
+    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), untaken: untakenRefs.has(ref.id), patchAlways: !!p.patchAlways, accessNone, moduleInstance: isModule });
     const was = out.get(ref.paramId);
     if (was === undefined || typeof was !== "string") { if (was === undefined) out.set(ref.paramId, rule); continue; }
     if (was !== rule) out.set(ref.paramId, typeof rule === "string" ? { refuse: `its ParameterRefs are hidden in ways ETS writes differently (${was}, ${rule})` } : rule);
   }
   return out;
+}
+// The declared parameter default of an inactive parameter (Parameter/@Value, never ParameterRef/@Value),
+// applying Parameter@BaseValue inside a module instance when declared.
+function hiddenParamDefault(app: AppConfig, refId: string, param: Param, cfgParam: CfgParam, instances: ModuleInstance[]): string | undefined {
+  if (cfgParam.baseValueArg === undefined) return param.value ?? cfgParam.value;
+  const inst = moduleInstanceForRef(app, refId, instances);
+  return resolveParamDefault(undefined, cfgParam, inst ? moduleInstanceArgLookup(app, inst) : undefined);
 }
 // The image with `value` at the parameter's place; null where its type does not take the value.
 function withValue(img: Buffer, param: { offset?: number; bitOffset?: number }, type: ParamType, value: string | undefined): Buffer | null {
@@ -713,12 +782,11 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const active = built.imageValues;
   // The parameters an active ref places: another ref of theirs is not a hidden parameter.
   const shown = new Set([...active.keys()].map((r) => model.refs.get(r)?.paramId));
-  const hiddenRules = hiddenRulesOf(app, model.refs.values(), built.rejectedRefs, shown);
+  const hiddenRules = hiddenRulesOf(app, model.refs.values(), built.rejectedRefs, built.untakenRefs, shown);
   // The hidden parameters whose bytes no ETS download shows: refused after the loop where their default would change a
-  // byte no written parameter holds.
-  const unshown: { refId: string; param: Param; type: ParamType | undefined; value?: string; reason: string; accessNone: boolean }[] = [];
+  // byte no written parameter holds. `excludeMask` masks bytes excluded from the comparison (e.g. inside a module region).
+  const unshown: { refId: string; param: Param; type: ParamType | undefined; resolveValue: () => string | undefined; reason: string; accessNone: boolean; excludeMask?: number[] }[] = [];
   const activeBits = new Array<number>(seg.size).fill(0); // bits owned by active parameters (never clobbered by hidden defaults)
-  const hiddenDefaults = new Array<number>(seg.size).fill(0); // the bits hidden parameters' defaults wrote
   // Parameters with at least one non-Access="None" ParameterRef (used to distinguish all-Access="None" idle unions).
   const hasUserFacingRef = new Set<string>();
   for (const r of app.refs.values()) if (r.access !== "None") hasUserFacingRef.add(r.paramId);
@@ -729,31 +797,60 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     if (u !== undefined) activeUnions.add(u);
   }
 
-  // Memory span [min, max] of each module instance's placed params: the contiguous
-  // channel region the allocator assigned. A non-module param inside one of these is a
-  // displaced channel variant and must not be owned (see the doc comment).
+  // Only module instances whose <Module> node the configuration actually reaches participate in
+  // module regions and inactive module-instance defaults: an unreached instance carried over from
+  // an ETS project must neither displace active channels nor write defaults into another variant's memory.
+  const reachedInstIds = new Set(instances.filter((mi) => built.modulesReached.has(`${app.id}_${mi.refId}`)).map((mi) => mi.id));
+
+  // Memory spans [min, max] of each reached module instance's placed params, grouped per
+  // (instance, BaseOffset argument) so disjoint allocators of one instance never form a single
+  // bounding box over unrelated static parameters between them (e.g. M-0233_A-0002-01-F1F8's
+  // MD-1_A-4 and MD-1_A-2). Fixed-offset module params without a BaseOffset argument contribute
+  // only their own byte range. A non-module param fully inside these regions is a displaced channel
+  // variant and is not owned; a partial overlap refuses if bytes outside module regions differ from
+  // the template.
   const moduleSpans: { min: number; max: number }[] = [];
-  const spanByInst = new Map<string, { min: number; max: number }>();
+  const spanByInstAlloc = new Map<string, { min: number; max: number }>();
+  const paramByteSpan = (p: Param, t: ParamType | undefined): number => {
+    if (t?.base === "RawData") return validRawMaxSize(t.maxSize) ? 4 + t.maxSize : 1;
+    const bits = t && Number.isFinite(t.sizeInBit) && t.sizeInBit > 0 ? t.sizeInBit : colorBits(app, p.typeId);
+    return bits ? byteWidth(bits, p.bitOffset) : 1;
+  };
   for (const ref of model.refs.values()) {
-    if (!ref.id.includes("_MI-")) continue;
+    if (!INSTANCE.test(ref.id)) continue;
+    const refInst = moduleInstanceForRef(app, ref.id, instances);
+    if (!refInst || !reachedInstIds.has(refInst.id)) continue;
     const p = model.params.get(ref.paramId);
-    if (!p || p.offset === undefined) continue;
+    if (!p || !Number.isFinite(p.offset)) continue;
+    const off = p.offset!;
     // Offsets are segment-relative; only count module params in THIS segment, else a
     // module in another LSM would pollute the span and exclude unrelated offsets here.
     if (p.codeSegment && model.segments.find((s) => s.id === p.codeSegment)?.lsm !== lsm) continue;
-    const t = model.types.get(p.typeId);
-    const n = t?.base === "RawData"
-      ? (validRawMaxSize(t.maxSize) ? 4 + t.maxSize : 1)
-      : t ? byteWidth(t.sizeInBit, p.bitOffset) : 1;
-    const key = ref.id.match(/MD-\d+_M-\d+_MI-\d+/)?.[0];
-    if (!key) continue;
-    const s = spanByInst.get(key) ?? { min: Infinity, max: -Infinity };
-    s.min = Math.min(s.min, p.offset);
-    s.max = Math.max(s.max, p.offset + n - 1);
-    spanByInst.set(key, s);
+    const n = paramByteSpan(p, model.types.get(p.typeId));
+    const baseParam = app.params.get(ref.paramId.replace(INSTANCE, ""));
+    if (baseParam?.baseOffsetArg === undefined) {
+      moduleSpans.push({ min: off, max: off + n - 1 });
+      continue;
+    }
+    const key = `${refInst.id}\0${baseParam.baseOffsetArg}`;
+    const s = spanByInstAlloc.get(key) ?? { min: Infinity, max: -Infinity };
+    s.min = Math.min(s.min, off);
+    s.max = Math.max(s.max, off + n - 1);
+    spanByInstAlloc.set(key, s);
   }
-  for (const s of spanByInst.values()) moduleSpans.push(s);
-  const inModuleRegion = (offset: number) => moduleSpans.some((s) => offset >= s.min && offset <= s.max);
+  for (const s of spanByInstAlloc.values()) moduleSpans.push(s);
+  const moduleRegionBits = new Array<number>(seg.size).fill(0);
+  for (const s of moduleSpans) {
+    for (let i = Math.max(0, s.min); i <= Math.min(seg.size - 1, s.max); i++) moduleRegionBits[i] = 0xff;
+  }
+  const moduleRegionOverlap = (offset: number, len = 1): "none" | "partial" | "full" => {
+    let any = false, all = len > 0;
+    for (let i = 0; i < len && offset + i < seg.size; i++) {
+      if (offset + i >= 0 && moduleRegionBits[offset + i]) any = true;
+      else all = false;
+    }
+    return !any ? "none" : all ? "full" : "partial";
+  };
 
   const img = Buffer.alloc(seg.size);
   seg.data.copy(img); // manufacturer default image (overwritten where owned)
@@ -770,8 +867,9 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const contested = opts.textRefusals === "skip" ? new Array<number>(seg.size).fill(0) : null;
   const rawPlacements: { refId: string; paramId: string; offset: number; len: number }[] = [];
 
+  type PendingHidden = { refId: string; paramId: string; param: Param; cfgParam: CfgParam; resolveValue: () => string | undefined };
   type PendingWrite = { refId: string; paramId: string; param: Param; cfgParam: ReturnType<typeof app.params.get>; value: string };
-  const pendingHidden: PendingWrite[] = [];
+  const pendingHidden: PendingHidden[] = [];
   const pendingIdleUnion: PendingWrite[] = [];
   const family = maskInfo(app.mask).family;
   const rawDataAllowed = family === "system-b" && lsm === 4;
@@ -799,7 +897,11 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
         const tpl = opts.fullFill !== undefined ? fullDownloadParamImage(app, { lsm, bytes: img, owned }, opts.fullFill) : img;
         const differs = !trial || ov.mine.some((m, i) => {
           const free = m & ~activeBits[i];
-          return free !== 0 && ((trial[i] ^ tpl[i]) & free) !== 0;
+          if (!free) return false;
+          // On a byte with no active bits, compare the whole byte: on a dataless segment with
+          // fullFill != 0, owning any bit of a previously-unowned byte flips its remaining bits
+          // from fullFill to 0x00 (matching ETS's RelMemory(4)).
+          return activeBits[i] === 0 ? trial[i] !== tpl[i] : ((trial[i] ^ tpl[i]) & free) !== 0;
         });
         if (differs) {
           if (opts.textRefusals === "skip") {
@@ -810,14 +912,6 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
         }
         return;
       }
-    }
-    // Two hidden parameters' defaults on the same bits that disagree: which one ETS writes is not shown.
-    if (kind === "hidden" && sized && holdsBits(hiddenDefaults, param, type.sizeInBit) && !withValue(img, param, type, v)?.equals(img)) {
-      if (opts.textRefusals === "skip") {
-        hiddenRefused.add(refId);
-        return;
-      }
-      throw hiddenRefusal(refId, `offset ${param.offset} of the parameter segment (LSM ${lsm})`, "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes");
     }
     let wrote: boolean;
     let writtenBits = type.sizeInBit;
@@ -850,7 +944,6 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     if (!wrote) return;
     if (contested && rawWrittenLen !== undefined) rawPlacements.push({ refId, paramId, offset: param.offset, len: rawWrittenLen });
     if (kind === "active") markOwned(activeBits, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
-    if (kind === "hidden") markOwned(hiddenDefaults, [], param.offset, param.bitOffset, writtenBits, seg.size, false);
     noteUnionWrite(unionWrites, treeOrder, contested, app, refId, paramId, before, img, param.offset, param.bitOffset ?? 0, writtenBits, `the parameter segment (LSM ${lsm})`);
     if (kind === "hidden" && calculated.has(refId) && calculated.get(refId) !== v) defaulted.add(refId);
     const verifiable = cfgParam?.access !== "None"; // Parameter/@Access="None" stays owned but unverified
@@ -866,49 +959,90 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     const param = model.params.get(ref.paramId);
     if (!param || param.offset === undefined) continue;
     if (param.codeSegment && model.segments.find((s) => s.id === param.codeSegment)?.lsm !== lsm) continue;
-    const cfgParam = app.params.get(ref.paramId);
+    const isModule = INSTANCE.test(ref.id);
+    const refInst = isModule ? moduleInstanceForRef(app, ref.id, instances) : undefined;
+    const isReachedModule = isModule && !!refInst && reachedInstIds.has(refInst.id);
+    const cfgParam = app.params.get(isModule ? ref.paramId.replace(INSTANCE, "") : ref.paramId);
+    const cfgRef = app.refs.get(isModule ? ref.id.replace(INSTANCE, "") : ref.id);
     // An integer parameter wider than the integer codec (6 bytes) has no encoding Busforge knows;
     // it is never owned and the device byte is preserved. A BinaryValue parameter of any width
     // writes its enumeration's bytes, a text parameter its characters, a packed TypeTime reaches
     // encode() so an unproven width refuses loudly, and a TypeRawData writes its 4-byte length + payload.
     const wType = model.types.get(param.typeId);
+    // Reserve activeBits for active parameters whose codec does not encode them (such as an unchanged
+    // HSV TypeColor or a >6-byte integer) so an overlapping inactive default never overwrites their bytes.
+    if (active.has(ref.id)) {
+      const actBits = wType && wType.base !== "RawData" && Number.isFinite(wType.sizeInBit) && wType.sizeInBit > 0
+        ? wType.sizeInBit
+        : colorBits(app, param.typeId);
+      if (actBits) markOwned(activeBits, [], param.offset, param.bitOffset, actBits, seg.size, false);
+    }
     if (wType && wType.base !== "BinaryValue" && wType.base !== "Text" && wType.base !== "Time" && wType.base !== "RawData" && Number.isFinite(wType.sizeInBit) && byteWidth(wType.sizeInBit, param.bitOffset) > MAX_INT_BYTES) continue;
     // Value source / ownership, in priority order:
-    //  - union member / module-instance param: own only when ACTIVE (overlap-safe).
     //  - any active param: own immediately in pass 1, use its resolved value.
-    //  - inactive plain param (user-facing or Access="None"): deferred to pass 2 (after active bits
-    //    are fixed) as hiddenParameterRule says. Where ETS writes its default, own it at its parameter
-    //    default, not at a value the project still stores for it: the MDT IP Interface/Router's full
-    //    download writes the defaults of inactive parameters the project holds other values for
-    //    (private corpus captures/mdt-router-ets6log-fulldownload.txt, RelMemory(4) +122, +124, +231,
-    //    +2692). Where ETS keeps the template: NOT owned. Parameter/@Access="None" defaults stay owned
+    //  - inactive non-union param (top-level outside module regions, or reached module-instance):
+    //    deferred to pass 2 (after active bits are fixed) as hiddenParameterRule says. Where ETS
+    //    writes its default, own it at its parameter (or BaseValue-resolved) default, not at a value
+    //    the project still stores for it: the MDT IP Interface/Router's full download writes the
+    //    defaults of inactive parameters the project holds other values for (private corpus
+    //    captures/mdt-router-ets6log-fulldownload.txt, RelMemory(4) +122, +124, +231, +2692).
+    //    Where ETS keeps the template: NOT owned. Parameter/@Access="None" defaults stay owned
     //    and written but excluded from `verify` (device-internal).
-    const gated = ref.id.includes("_MI-") || cfgParam?.union === true;
+    //  - union member: active in pass 1, top-level idle DefaultUnionParameter below, module-instance
+    //    unions stay unowned. Unreached module instances stay unowned.
     if (active.has(ref.id)) {
       const v = active.get(ref.id);
-      if (v !== undefined) writeParam(ref.id, ref.paramId, param, cfgParam, v, "active");
+      // Keep active module-instance verify/markers consistent with absoluteSegmentTargets (unresolved
+      // app.params lookup) so active module-instance Access="None" bytes stay verified and never drop
+      // editable ParameterRef/@Access="ReadWrite" module params out of post-flash verify.
+      if (v !== undefined) writeParam(ref.id, ref.paramId, param, isModule ? undefined : cfgParam, v, "active");
       continue;
     }
-    if (!gated && cfgParam && !inModuleRegion(param.offset) && !shown.has(ref.paramId)) {
-      // A LegacyPatchAlways one a calculation computed: the computed value, as ETS's download of bussard's synthetic
-      // `syn-param-calculation` writes it into its hidden output.
-      const value = cfgParam.patchAlways && calc.computed.has(ref.id) ? calculated.get(ref.id) : param.value;
+    const paramLen = paramByteSpan(param, wType);
+    const modOverlap = isModule ? "none" : moduleRegionOverlap(param.offset, paramLen);
+    if (cfgParam && !cfgParam.union && (isReachedModule || (!isModule && modOverlap !== "full")) && !shown.has(ref.paramId)) {
       const rule = hiddenRules.get(ref.paramId)!;
-      if (wType?.base === "RawData") {
-        if (rule !== "template") {
-          unshown.push({
-            refId: ref.id,
-            param,
-            type: wType,
-            value,
-            reason: rule === "default" ? "no ETS download shows whether ETS writes a hidden raw-data parameter at its default" : rule.refuse,
-            accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
-          });
-        }
+      if (rule === "template") continue;
+      // Lazy default resolution: defer hiddenParamDefault() until Pass 2 (after activeBits is complete)
+      // so an inactive BaseValue parameter fully covered by an active parameter never throws
+      // MODULE_ARG_UNRESOLVED, and read-back records hiddenRefused on unresolved args under any rule.
+      // A LegacyPatchAlways one a calculation computed takes the computed value (bussard syn-param-calculation).
+      const resolveValue = () =>
+        !isModule && cfgParam.patchAlways && calc.computed.has(ref.id)
+          ? calculated.get(ref.id)
+          : hiddenParamDefault(app, ref.id, param, cfgParam, instances);
+      if (!isModule && modOverlap === "partial") {
+        unshown.push({
+          refId: ref.id,
+          param,
+          type: wType,
+          resolveValue,
+          reason: "it partially overlaps a module region, and no ETS download shows whether ETS writes its bytes outside that region at its default",
+          accessNone: isAccessNone(cfgParam, cfgRef),
+          excludeMask: moduleRegionBits,
+        });
+      } else if (wType?.base === "RawData") {
+        unshown.push({
+          refId: ref.id,
+          param,
+          type: wType,
+          resolveValue,
+          reason: rule === "default" ? "no ETS download shows whether ETS writes a hidden raw-data parameter at its default" : rule.refuse,
+          accessNone: isAccessNone(cfgParam, cfgRef),
+        });
+      } else if (isModule && app.types.get(param.typeId)?.kind === "TypeColor") {
+        unshown.push({
+          refId: ref.id,
+          param,
+          type: wType,
+          resolveValue,
+          reason: rule === "default" ? "no ETS download shows whether ETS writes a hidden module-instance colour parameter at its default" : rule.refuse,
+          accessNone: isAccessNone(cfgParam, cfgRef),
+        });
       } else if (rule === "default") {
-        if (value !== undefined) pendingHidden.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
-      } else if (rule !== "template") {
-        unshown.push({ refId: ref.id, param, type: model.types.get(param.typeId), value, reason: rule.refuse, accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)) });
+        pendingHidden.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, resolveValue });
+      } else {
+        unshown.push({ refId: ref.id, param, type: wType, resolveValue, reason: rule.refuse, accessNone: isAccessNone(cfgParam, cfgRef) });
       }
       continue;
     }
@@ -922,8 +1056,8 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     //    members. Every other combination (unrejected under "None", "Background", MinEtsVersion < 5,
     //    LegacyPatchAlways, Access="None" or RawData outside rejected "None", non-System B) refuses
     //    where default and template differ. Module-instance unions stay unowned.
-    if ((opts.ownIdleUnionDefaults || opts.textRefusals === "skip") && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !ref.id.includes("_MI-")
-      && !activeUnions.has(cfgParam.unionId) && !inModuleRegion(param.offset)) {
+    if ((opts.ownIdleUnionDefaults || opts.textRefusals === "skip") && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !isModule
+      && !activeUnions.has(cfgParam.unionId) && modOverlap !== "full") {
       const unionAccessNone = cfgParam.access === "None" || !hasUserFacingRef.has(ref.paramId);
       const refAccessNone = app.refs.get(ref.id)?.access === "None";
       const defaultValue = app.refs.get(ref.id)?.value ?? param.value;
@@ -932,6 +1066,22 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       const writeDefault = !unionAccessNone && !cfgParam.patchAlways && family === "system-b" && app.downloadInvisibleParameters === undefined && rule === "default";
       if (keepTemplate) {
         // Proven: ETS keeps the segment template unowned.
+      } else if (modOverlap === "partial") {
+        // Refuse if either the XML default or the stored/calculated value (which writeDefault would
+        // write) differs from the template on bytes outside module regions.
+        const pushPartial = (val: string | undefined) => unshown.push({
+          refId: ref.id,
+          param,
+          type: wType,
+          resolveValue: () => val,
+          reason: "it partially overlaps a module region, and no ETS download shows whether ETS writes its bytes outside that region at its default",
+          accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
+          excludeMask: moduleRegionBits,
+        });
+        pushPartial(defaultValue);
+        if (writeDefault && !refAccessNone && calculated.has(ref.id) && calculated.get(ref.id) !== defaultValue) {
+          pushPartial(calculated.get(ref.id));
+        }
       } else if (wType?.base === "RawData") {
         // When the hidden rule itself is proven "default" on a mixed-access user-facing union, skip
         // sibling Access="None" refs just as pendingIdleUnion does; otherwise check every ref.
@@ -940,7 +1090,7 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
             refId: ref.id,
             param,
             type: wType,
-            value: defaultValue,
+            resolveValue: () => defaultValue,
             reason: "no ETS download shows whether ETS writes a hidden raw-data union default",
             accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
           });
@@ -967,14 +1117,80 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
           refId: ref.id,
           param,
           type: model.types.get(param.typeId),
-          value: defaultValue,
+          resolveValue: () => defaultValue,
           reason,
           accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
         });
       }
     }
   }
-  for (const h of pendingHidden) writeParam(h.refId, h.paramId, h.param, h.cfgParam, h.value, "hidden");
+  // Two-pass order-independent conflict check across hidden defaults: resolve each default only
+  // when not completely covered by activeBits, accumulate every bit each non-active-overlapping
+  // hidden default would write, then reject every ref touching a bit where two defaults disagree
+  // (refuse in write mode, record in hiddenRefused without owning any of its bits in read-back).
+  const hiddenZero = new Uint8Array(seg.size);
+  const hiddenOne = new Uint8Array(seg.size);
+  const resolvedHidden: { h: PendingHidden; value: string; mask: { offset: number; bits: number[] } | null; partialActive: boolean }[] = [];
+  for (const h of pendingHidden) {
+    const type = model.types.get(h.param.typeId);
+    const sized = !!type && Number.isFinite(type.sizeInBit) && type.sizeInBit > 0;
+    const covBits = sized ? type.sizeInBit : colorBits(app, h.param.typeId);
+    if (covBits !== undefined && bitOverlap(activeBits, h.param, covBits).kind === "full") continue;
+    let value: string | undefined;
+    try {
+      value = h.resolveValue();
+    } catch (e) {
+      if (opts.textRefusals === "skip" && e instanceof ProductError && e.code === "MODULE_ARG_UNRESOLVED") {
+        hiddenRefused.add(h.refId);
+        continue;
+      }
+      throw e;
+    }
+    if (value === undefined) continue;
+    let mask: { offset: number; bits: number[] } | null = null;
+    let partialActive = false;
+    const off = h.param.offset;
+    if (sized && off !== undefined && Number.isInteger(off) && off >= 0) {
+      const span = byteWidth(type.sizeInBit, h.param.bitOffset);
+      if (off + span <= seg.size) {
+        const bits = new Array<number>(span).fill(0);
+        markOwned(bits, [], 0, h.param.bitOffset, type.sizeInBit, span, false);
+        partialActive = bits.some((m, j) => (m & activeBits[off + j]) !== 0);
+        if (!partialActive) {
+          const scratch = Buffer.alloc(span);
+          let ok = false;
+          try { ok = encode(scratch, 0, h.param.bitOffset ?? 0, type, value); }
+          catch (e) { if (!(e instanceof ProductError)) throw e; }
+          if (ok) {
+            for (let j = 0; j < span; j++) {
+              const m = bits[j];
+              if (!m) continue;
+              hiddenOne[off + j] |= m & scratch[j];
+              hiddenZero[off + j] |= m & ~scratch[j];
+            }
+            mask = { offset: off, bits };
+          }
+        }
+      }
+    }
+    resolvedHidden.push({ h, value, mask, partialActive });
+  }
+  // Write all non-active-overlapping hidden defaults before evaluating partial-active-overlap
+  // checks so ref declaration order never changes whether an uncovered bit agrees with img/tpl.
+  const orderedHidden = [
+    ...resolvedHidden.filter((e) => !e.partialActive),
+    ...resolvedHidden.filter((e) => e.partialActive),
+  ];
+  for (const { h, value, mask } of orderedHidden) {
+    if (mask && mask.bits.some((m, j) => (m & hiddenOne[mask.offset + j] & hiddenZero[mask.offset + j]) !== 0)) {
+      if (opts.textRefusals === "skip") {
+        hiddenRefused.add(h.refId);
+        continue;
+      }
+      throw hiddenRefusal(h.refId, `offset ${h.param.offset} of the parameter segment (LSM ${lsm})`, "another hidden parameter's default on the same bits differs, and no ETS download shows which of them ETS writes");
+    }
+    writeParam(h.refId, h.paramId, h.param, h.cfgParam, value, "hidden");
+  }
   for (const u of pendingIdleUnion) writeParam(u.refId, u.paramId, u.param, u.cfgParam, u.value, "idleUnion");
   // In a filled System B full download (`opts.fullFill` set), unowned bytes of a dataless segment stay at the
   // allocation fill rather than 0x00, so an unknown hidden parameter rule compares against that filled template
@@ -990,25 +1206,48 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       if (!finite && u.type.base !== "Time" && u.type.base !== "RawData") continue;
       const at = u.param.offset;
       let differs: boolean;
+      const excluded = (i: number) => activeBits[i] | (u.excludeMask?.[i] ?? 0);
+      const resolveUnshown = (): { ok: true; value: string | undefined } | { ok: false } => {
+        try {
+          return { ok: true, value: u.resolveValue() };
+        } catch (e) {
+          if (opts.textRefusals === "skip" && e instanceof ProductError && e.code === "MODULE_ARG_UNRESOLVED") {
+            hiddenRefused.add(u.refId);
+            return { ok: false };
+          }
+          throw e;
+        }
+      };
       if (u.type.base === "RawData") {
+        const res = resolveUnshown();
+        if (!res.ok) continue;
         let raw: Buffer | null = null;
-        if (rawDataAllowed && at !== undefined && u.value !== undefined) {
-          try { raw = rawDataSegmentBytes(img.length, at, u.param.bitOffset, u.type, u.value); }
+        if (rawDataAllowed && at !== undefined && res.value !== undefined) {
+          try { raw = rawDataSegmentBytes(img.length, at, u.param.bitOffset, u.type, res.value); }
           catch (e) { if (!(e instanceof ProductError)) throw e; }
         }
         const ov = raw ? bitOverlap(activeBits, u.param, raw.length * 8) : null;
-        if (ov?.kind === "full") continue;
-        differs = !raw || at === undefined || (ov?.kind === "partial"
-          ? ov.mine.some((m, i) => { const free = m & ~activeBits[i]; return free !== 0 && ((raw[i - at] ^ template[i]) & free) !== 0; })
-          : !raw.equals(template.subarray(at, at + raw.length)));
+        if (ov && !ov.mine.some((m, i) => (m & ~excluded(i)) !== 0)) continue;
+        differs = !raw || at === undefined || !ov || ov.mine.some((m, i) => {
+          const free = m & ~excluded(i);
+          return free !== 0 && ((raw[i - at] ^ template[i]) & free) !== 0;
+        });
       } else {
-        const ov = finite ? bitOverlap(activeBits, u.param, u.type.sizeInBit) : null;
-        if (ov?.kind === "full") continue;
-        const written = withValue(img, u.param, u.type, u.value);
-        const span = finite ? byteWidth(u.type.sizeInBit, u.param.bitOffset) : 0;
-        differs = !written || at === undefined || (ov?.kind === "partial"
-          ? ov.mine.some((m, i) => { const free = m & ~activeBits[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
-          : !written.subarray(at, at + span).equals(template.subarray(at, at + span)));
+        const bits = finite && u.type.sizeInBit > 0 ? u.type.sizeInBit : colorBits(app, u.param.typeId);
+        const ov = bits !== undefined ? bitOverlap(activeBits, u.param, bits) : null;
+        if (ov && !ov.mine.some((m, i) => (m & ~excluded(i)) !== 0)) continue;
+        const res = resolveUnshown();
+        if (!res.ok) continue;
+        const written = withValue(img, u.param, u.type, res.value);
+        differs = !written || at === undefined || !ov || ov.mine.some((m, i) => {
+          const excl = excluded(i);
+          const free = m & ~excl;
+          if (!free) return false;
+          // On a byte with no excluded bits, compare the whole byte: on a dataless segment with
+          // fullFill != 0, owning even 1 bit of an unowned byte flips its remaining bits from
+          // fullFill to 0x00 (matching ETS's RelMemory(4)), so writing the default changes the byte.
+          return excl === 0 ? written[i] !== template[i] : ((written[i] ^ template[i]) & free) !== 0;
+        });
       }
       if (differs) {
         if (opts.textRefusals === "skip") {

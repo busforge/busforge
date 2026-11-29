@@ -121,10 +121,11 @@ export function toAppModel(app: AppConfig, opts: { includeUnions?: boolean; inst
 // placement ETS bakes into a project 0.xml; it is hardware byte-verified against the
 // real Theben channel devices (see docs/device-memory-model.md).
 //
-// Materialised params carry NO default value: whether an instance param is actually
-// WRITTEN is decided by visibility (the caller passes the resolved active values as the
-// build's instanceValues). An inactive branch's param therefore stays at the segment
-// default, exactly as ETS leaves it. Non-memory module params (e.g. the channel name
+// Materialised params carry NO default value on the flat projection (so the legacy
+// buildParameterImage path stays byte-identical). Active values come from visibility
+// resolution (the caller passes buildDeviceConfig's imageValues), while inactive
+// module-instance defaults are resolved from AppConfig by buildRelativeSegmentTarget
+// according to hiddenParameterRule. Non-memory module params (e.g. the channel name
 // text) are still materialised, with no offset, so a stored value for them counts as
 // placeable (not an unmapped-ref flash refusal) even though nothing is written.
 function materializeModuleParams(
