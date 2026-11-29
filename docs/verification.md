@@ -224,17 +224,22 @@ itself, so no capture is needed. That is not built yet.
 ### ETS's download record
 
 ETS keeps a record of each download in the project it saves afterwards, on the device's
-`DeviceInstance`: `LoadedImage` (the bytes it loaded) and `CheckSums` (the CRCs the device reported
-for them). It is a second ETS oracle that needs no capture: Busforge's image for the configuration
-the project stores is held against ETS's bytes offline, for every device of every project that
-carries a record (`tools/ets-records.test.ts`).
+`DeviceInstance`: `LoadedImage` (the bytes it loaded, or a catalogue factory image seeded on insert
+before ETS downloads the application) and `CheckSums` (the CRCs the device reported for them, or the
+catalogue's factory CRCs). It is a second ETS oracle that needs no capture: Busforge's image for the
+configuration the project stores is held against ETS's bytes offline, for every completely downloaded
+device of every project that carries a record (`tools/ets-records.test.ts`).
 
-**Which devices carry one.** Exactly those whose application's load procedure names
-`LdCtrlLoadImageProp`, once ETS has downloaded them, and only for the load-state machines 3 and 4
-(the com-object table and the application). In the test corpus: every MV-07B0 application and the
-Gira Tastsensor 3 Komfort (MV-0705). The applications without it (MDT BE-02001.02 and BE-06001.02,
-ABB US/U 4.2, Theben TheLuxa P300 and Meteodata 140 S, the Auro presence detector, the Steinel
-TruePresence, the MDT IP Interface Secure) carry none, also after a download.
+**Which devices carry one.** Every device whose application's load procedure names
+`LdCtrlLoadImageProp`, once ETS has downloaded it, and only for the load-state machines 3 and 4
+(the com-object table and the application). A product whose catalogue entry carries a factory image
+(`Hardware2Program/@LoadedImage` and `@CheckSums`, such as the IPAS PowerBlock o16) also carries
+that record on `DeviceInstance` before ETS downloads its application; the comparison excludes
+devices whose `DeviceInstance/@ApplicationProgramLoaded` flag is false. In the test corpus: every
+MV-07B0 application and the Gira Tastsensor 3 Komfort (MV-0705). The applications without
+`LdCtrlLoadImageProp` (MDT BE-02001.02 and BE-06001.02, ABB US/U 4.2, Theben TheLuxa P300 and
+Meteodata 140 S, the Auro presence detector, the Steinel TruePresence, the MDT IP Interface Secure)
+carry none, also after a download.
 
 **The layout**, little-endian throughout (`packages/project/src/loadedimage.ts`, which refuses every
 kind, object, flag and mask value below that the corpus does not show, and any length that does not
@@ -252,17 +257,20 @@ CheckSums = base64([u16 1][u16 1][u32 1][u32 objects]
   per object: [u8 object][u32 regions], per region: [u8 flag][u16 crc])
 ```
 
-**What the record holds.** The bytes of ETS's last download of that object. After a full download a
-System B record covers the whole segment, the fill ETS did not write included. After a parameter
-download it holds what that download wrote: on a Theben MIX 2, the 575 bytes of a partial download
-are exactly the bytes its record marks. On the Gira, the 80 bytes of `AS-444E` no parameter covers
-are masked out, as ETS leaves them unwritten ([load-procedures.md](load-procedures.md#which-bytes-ets-writes)).
-A record can also lack an object that `CheckSums` still names: after a parameter download the Jung
-400021SE, the Theben MIX 2 and the OpenKNX RaumController, and the Theben DALI-Gateway, hold the
-application only. Their com-object table is then not compared.
+**What the record holds.** The bytes of ETS's last download of that object, or the catalogue's
+factory image (`Hardware2Program/@LoadedImage`) before ETS has downloaded the application. After a
+full download a System B record covers the whole segment, the fill ETS did not write included. After
+a parameter download it holds what that download wrote: on a Theben MIX 2, the 575 bytes of a partial
+download are exactly the bytes its record marks. On the Gira, the 80 bytes of `AS-444E` no parameter
+covers are masked out, as ETS leaves them unwritten
+([load-procedures.md](load-procedures.md#which-bytes-ets-writes)). A record can also lack an object
+that `CheckSums` still names: after a parameter download the Jung 400021SE, the Theben MIX 2 and the
+OpenKNX RaumController, and the Theben DALI-Gateway, hold the application only. Their com-object
+table is then not compared.
 
 **What `CheckSums` holds.** For each region of the object's memory-control block (PID 27), the CRC the
-device reported at the end of that download, in the device's own CRC convention: CRC-16/CCITT-FALSE
+device reported at the end of that download (or the factory CRC from `Hardware2Program/@CheckSums`
+before the application is downloaded), in the device's own CRC convention: CRC-16/CCITT-FALSE
 on the GVS AMMA, the augmented CRC-16/CCITT (`crc16Ccitt`) on the Jung 400021SE, the Theben MIX 2, the
 MDT IP Router and the MEAN WELL KNX-40E. The test pins it on every record that covers its regions whole,
 and on the GVS AMMA against ETS's PID 27 read in the capture of the download; ETS's PID 27 reads in the
@@ -275,9 +283,10 @@ match, falling back to partial download".
 **What it proves.** The reference axis of [`evidence-contract.md`](evidence-contract.md), offline: on
 every byte ETS marks, Busforge's image equals ETS's for that configuration. It proves nothing about
 transfer, behaviour or persistence, and it holds only where the project still shows the configuration
-of that download. So the comparison skips a device ETS marks as changed since (a load flag cleared,
-see [findings.md](findings.md)), and names each one. Even with every flag set the record can be
-older than the project: ETS does not always write an object again when a link changes. On a GVS AMMA,
+of that download. So the comparison skips a device ETS marks as changed since or whose application ETS
+never downloaded (a load flag cleared, see [findings.md](findings.md)), and names each one. Even with
+every flag set the record can be older than the project: ETS does not always write an object again
+when a link changes. On a GVS AMMA,
 the record still held a com-object table from before an object was linked, with its communication
 flag cleared, while ETS's own later download of the linked object sets it. Such a byte is a lead to
 explain against a capture, never a reason to change what Busforge writes; the known ones are named

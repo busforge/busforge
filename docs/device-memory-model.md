@@ -728,7 +728,9 @@ advertise communication. The consequence for a group-address flash is in
 
 This holds for what the captures show: applications that name **no ETS download plugin**,
 on products whose catalogue entry carries **no factory image** (`Hardware2Program/@LoadedImage`).
-Every application in the test corpus is such an application. ETS downloads an application that
+Every application in the test corpus whose full download is compared is such an application (no
+recorded application names a download plugin, and the catalogue-sweep products that carry a factory
+image are currently refused or incomplete). ETS downloads an application that
 names a plugin (`<Static><Extension EtsDownloadPlugin="{GUID}">`, a non-empty value) through
 that plugin, and no capture shows what it writes into the com-object table. For such an
 application Busforge refuses the full download and every group-address flash that writes the
@@ -737,8 +739,8 @@ table, and with them the structural flash, before anything is sent
 holds it, stays offered on a device the project has programmed, and a device it never programmed
 is pointed at ETS (`NEVER_PROGRAMMED_USE_ETS`). A factory image that holds
 the com-object table is not yet detected: the catalogue attribute does not reach the write
-path, so such a product is written by the rule above ([roadmap.md](roadmap.md)). No product
-in the test corpus carries one.
+path, so such a product is written by the rule above ([roadmap.md](roadmap.md)). None of the
+factory-image products in the test corpus is currently compared against Busforge.
 
 ### MV-0705 layout: manufacturer template plus overlay
 
