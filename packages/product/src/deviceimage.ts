@@ -682,9 +682,11 @@ export function buildRelativeSegmentTarget(
   app: AppConfig,
   values: Map<string, string>,
   lsm: number,
-  // ownIdleUnionDefaults: own the DefaultUnionParameter member of every union with no active member,
-  // as ETS writes it in both its full and its parameter download (GVS AMMA captures).
-  // The read-back model leaves it unset: it compares what the configuration derives.
+  // ownIdleUnionDefaults: handle the DefaultUnionParameter member of each top-level union with no
+  // active member where ETS captures prove it (owned on System B without DownloadInvisibleParameters
+  // from MinEtsVersion 5, kept at template for rejected branches under "None", refused otherwise
+  // where default and template differ). Read-back leaves it unset so proven idle unions stay unowned
+  // while textRefusals: "skip" still records unproven ones in hiddenRefused.
   opts: RelativeOpts = {},
 ): RelativeSegmentTarget | null {
   const built = relativeSegmentTarget(app, values, lsm, opts, {});
@@ -911,50 +913,64 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       continue;
     }
     //  - a union with NO active member: ETS writes its user-facing DefaultUnionParameter member
+    //    under System B without DownloadInvisibleParameters and with MinEtsVersion >= 5.0
     //    (GVS AMMA capture: every disabled channel's unions, byte for byte; M-0085_A-0033-22-81DC
-    //    UP-124 where a user-facing ref sits alongside an Access="None" ref). An all-Access="None"
-    //    or Parameter/@Access="None" DefaultUnionParameter keeps the template where captures show it
-    //    (System B "None": M-0001_A-20DE/20DF, M-0004_A-7072, M-00A0_A-20DE/20DF) and refuses
-    //    otherwise where default and template differ. Module-instance unions stay unowned.
-    if (opts.ownIdleUnionDefaults && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !ref.id.includes("_MI-")
+    //    UP-124 where a user-facing ref sits alongside an Access="None" ref). Under System B
+    //    DownloadInvisibleParameters="None" where every ref lies in a rejected branch, ETS keeps
+    //    the template for both user-facing (M-0088_A-7315-11-401D-O0048 UP-60/UP-62) and
+    //    Access="None" (M-0001_A-20DE/20DF, M-0004_A-7072, M-00A0_A-20DE/20DF) DefaultUnionParameter
+    //    members. Every other combination (unrejected under "None", "Background", MinEtsVersion < 5,
+    //    LegacyPatchAlways, Access="None" or RawData outside rejected "None", non-System B) refuses
+    //    where default and template differ. Module-instance unions stay unowned.
+    if ((opts.ownIdleUnionDefaults || opts.textRefusals === "skip") && cfgParam?.unionDefault && cfgParam.unionId !== undefined && !ref.id.includes("_MI-")
       && !activeUnions.has(cfgParam.unionId) && !inModuleRegion(param.offset)) {
-      const value = calculated.get(ref.id) ?? app.refs.get(ref.id)?.value ?? param.value;
       const unionAccessNone = cfgParam.access === "None" || !hasUserFacingRef.has(ref.paramId);
-      if (wType?.base === "RawData") {
-        if (unionAccessNone) {
-          if (!(family === "system-b" && app.downloadInvisibleParameters === "None")) {
-            unshown.push({
-              refId: ref.id,
-              param,
-              type: wType,
-              value,
-              reason: "no ETS download shows whether ETS writes a hidden raw-data union default",
-              accessNone: true,
-            });
-          }
-        } else if (app.refs.get(ref.id)?.access !== "None") {
+      const refAccessNone = app.refs.get(ref.id)?.access === "None";
+      const defaultValue = app.refs.get(ref.id)?.value ?? param.value;
+      const rule = hiddenRules.get(ref.paramId)!;
+      const keepTemplate = family === "system-b" && app.downloadInvisibleParameters === "None" && rule === "template";
+      const writeDefault = !unionAccessNone && !cfgParam.patchAlways && family === "system-b" && app.downloadInvisibleParameters === undefined && rule === "default";
+      if (keepTemplate) {
+        // Proven: ETS keeps the segment template unowned.
+      } else if (wType?.base === "RawData") {
+        // When the hidden rule itself is proven "default" on a mixed-access user-facing union, skip
+        // sibling Access="None" refs just as pendingIdleUnion does; otherwise check every ref.
+        if (!(writeDefault && refAccessNone)) {
           unshown.push({
             refId: ref.id,
             param,
             type: wType,
-            value,
+            value: defaultValue,
             reason: "no ETS download shows whether ETS writes a hidden raw-data union default",
-            accessNone: false,
+            accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
           });
         }
-      } else if (unionAccessNone) {
-        if (!(family === "system-b" && app.downloadInvisibleParameters === "None")) {
-          unshown.push({
-            refId: ref.id,
-            param,
-            type: model.types.get(param.typeId),
-            value,
-            reason: `no ETS download shows whether ETS writes a hidden Access="None" union default on ${family} with ${declared}`,
-            accessNone: true,
-          });
+      } else if (writeDefault) {
+        if (opts.ownIdleUnionDefaults && !refAccessNone) {
+          const value = calculated.get(ref.id) ?? defaultValue;
+          if (value !== undefined) pendingIdleUnion.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
         }
-      } else if (app.refs.get(ref.id)?.access !== "None" && value !== undefined) {
-        pendingIdleUnion.push({ refId: ref.id, paramId: ref.paramId, param, cfgParam, value });
+      } else {
+        let reason: string;
+        if (unionAccessNone) {
+          reason = family === "system-b" && app.downloadInvisibleParameters === "None"
+            ? `no ETS download shows whether ETS writes a hidden Access="None" union default${cfgParam.patchAlways ? " with LegacyPatchAlways" : " outside a rejected branch"} on ${family} with ${declared}`
+            : `no ETS download shows whether ETS writes a hidden Access="None"${cfgParam.patchAlways ? " LegacyPatchAlways" : ""} union default on ${family} with ${declared}`;
+        } else if (cfgParam.patchAlways) {
+          reason = `no ETS download shows whether ETS writes a hidden LegacyPatchAlways union default on ${family} with ${declared}`;
+        } else if (typeof rule !== "string") {
+          reason = rule.refuse;
+        } else {
+          reason = `no ETS download shows whether ETS writes a hidden union default on ${family} with ${declared}`;
+        }
+        unshown.push({
+          refId: ref.id,
+          param,
+          type: model.types.get(param.typeId),
+          value: defaultValue,
+          reason,
+          accessNone: isAccessNone(cfgParam, app.refs.get(ref.id)),
+        });
       }
     }
   }
@@ -980,18 +996,18 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
           try { raw = rawDataSegmentBytes(img.length, at, u.param.bitOffset, u.type, u.value); }
           catch (e) { if (!(e instanceof ProductError)) throw e; }
         }
-        const ov = raw ? bitOverlap(owned, u.param, raw.length * 8) : null;
+        const ov = raw ? bitOverlap(activeBits, u.param, raw.length * 8) : null;
         if (ov?.kind === "full") continue;
         differs = !raw || at === undefined || (ov?.kind === "partial"
-          ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((raw[i - at] ^ template[i]) & free) !== 0; })
+          ? ov.mine.some((m, i) => { const free = m & ~activeBits[i]; return free !== 0 && ((raw[i - at] ^ template[i]) & free) !== 0; })
           : !raw.equals(template.subarray(at, at + raw.length)));
       } else {
-        const ov = finite ? bitOverlap(owned, u.param, u.type.sizeInBit) : null;
+        const ov = finite ? bitOverlap(activeBits, u.param, u.type.sizeInBit) : null;
         if (ov?.kind === "full") continue;
         const written = withValue(img, u.param, u.type, u.value);
         const span = finite ? byteWidth(u.type.sizeInBit, u.param.bitOffset) : 0;
         differs = !written || at === undefined || (ov?.kind === "partial"
-          ? ov.mine.some((m, i) => { const free = m & ~owned[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
+          ? ov.mine.some((m, i) => { const free = m & ~activeBits[i]; return free !== 0 && ((written[i] ^ template[i]) & free) !== 0; })
           : !written.subarray(at, at + span).equals(template.subarray(at, at + span)));
       }
       if (differs) {

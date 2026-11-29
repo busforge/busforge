@@ -111,12 +111,13 @@ depends on is hardware-proven.
   changes, so a parameter a change deactivates goes back to its `<Data>` template value
   ([findings.md](findings.md) §28). The structural flash does that; the plain parameter flash still
   writes only active parameters' bytes, leaving old values in bytes nothing reads.
-- **Idle unions in module instances and under `DownloadInvisibleParameters="None"`.** The full download
-  and the System B parameter flash write an idle union's `DefaultUnionParameter` as ETS does, except in
-  module instances, which no capture covers (those bytes stay unowned). Open gap: on System B
-  applications declaring `DownloadInvisibleParameters="None"`, ETS keeps the `<Data>` template for
-  rejected user-facing `DefaultUnionParameter` members of idle unions, whereas Busforge still writes
-  their default.
+- **Idle unions in module instances and unproven option combinations.** The full download and the
+  System B parameter flash handle top-level idle unions' `DefaultUnionParameter` as ETS does where
+  captures prove it (written at default without `DownloadInvisibleParameters` from `MinEtsVersion` 5,
+  kept at template for rejected branches under `DownloadInvisibleParameters="None"`, refused for
+  unproven combinations such as unrejected `"None"`, `"Background"`, `MinEtsVersion` below 5,
+  `LegacyPatchAlways`, or `Access="None"` outside rejected `"None"`). Idle unions in module instances
+  remain unowned because no capture covers them yet.
 - **Hidden parameters in modular System B applications under `MinEtsVersion >= 5.0`.** Open gaps:
   (1) `inModuleRegion()` currently collapses all `BaseOffset` allocators of a module instance into one
   `[min, max]` span, suppressing inactive static parameter defaults sitting between two disjoint

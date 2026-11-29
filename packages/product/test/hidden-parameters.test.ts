@@ -404,8 +404,8 @@ ${mask === "MV-07B0" ? '<Options DownloadInvisibleParameters="Background"/>' : "
     expect(hex(relative(dataless16))).toBe("5000");
   });
 
-  test("idle Access=\"None\" DefaultUnionParameter keeps template under System B \"None\" and refuses otherwise where default != template", () => {
-    const mk = (opts: { option?: string; paramAccessNone?: boolean; extraRwRef?: boolean; val?: number }) => parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+  test("idle Access=\"None\" DefaultUnionParameter keeps template under System B \"None\" (rejected branch) and refuses otherwise where default != template", () => {
+    const mk = (opts: { option?: string; paramAccessNone?: boolean; extraRwRef?: boolean; val?: number; rejected?: boolean }) => parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
 <ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="IdleUnionAccessNone">
 <Static><Code><RelativeSegment Id="${A}_RS-04-00000" Name="main" LoadStateMachine="4" Size="2" Offset="0"><Data>AAA=</Data></RelativeSegment></Code>
@@ -423,12 +423,14 @@ ${mask === "MV-07B0" ? '<Options DownloadInvisibleParameters="Background"/>' : "
 </ParameterRefs>
 ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
 </Static>
-<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/></ParameterBlock></ChannelIndependentBlock></Dynamic>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/>${opts.rejected ? `<choose ParamRefId="${R(1)}"><when test="2"><ParameterRefRef RefId="${R(2)}"/>${opts.extraRwRef ? `<ParameterRefRef RefId="${R(2)}2"/>` : ""}</when></choose>` : ""}</ParameterBlock></ChannelIndependentBlock></Dynamic>
 </ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
-    // Proven: System B "None" keeps template unowned.
-    const kept = relative(mk({ option: "None", paramAccessNone: true }));
+    // Proven: System B "None" with every ref in a rejected branch keeps template unowned.
+    const kept = relative(mk({ option: "None", paramAccessNone: true, rejected: true }));
     expect(hex(kept)).toBe("0100");
     expect(kept.owned).toEqual([0xff, 0]);
+    // Unproven: System B "None" with an unrejected (in no block) Access="None" union default refuses.
+    expect(() => relative(mk({ option: "None", paramAccessNone: true, rejected: false }))).toThrow(refused(/Access="None" union default outside a rejected branch/));
     // Unproven: System B MinEtsVersion 5.0 no option with Parameter/@Access="None" (even with a ReadWrite ref) or all-Access="None" refs refuses.
     expect(() => relative(mk({ paramAccessNone: true }))).toThrow(refused(/Access="None" union default/));
     expect(() => relative(mk({ paramAccessNone: true, extraRwRef: true }))).toThrow(refused(/Access="None" union default/));
@@ -444,6 +446,167 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
     const mixedUser = relative(mk({ paramAccessNone: false, extraRwRef: true }));
     expect(hex(mixedUser)).toBe("0109");
     expect(mixedUser.owned).toEqual([0xff, 0xff]);
+  });
+
+  test("idle user-facing DefaultUnionParameter respects DownloadInvisibleParameters=\"None\" (rejected) and refuses unproven combinations", () => {
+    const mk = (opts: { option?: string; minEts?: string; rejected?: boolean; secondUnrejectedRef?: boolean; patchAlways?: boolean; val?: number; bits?: 4 | 8; raw?: boolean; dataless?: boolean }) => {
+      const bits = opts.bits ?? 8;
+      const typeRef = opts.raw ? `${A}_PT-RAW` : `${A}_PT-${bits}`;
+      const val = opts.raw ? (opts.val === 0 ? "" : "AQID") : String(opts.val ?? (bits === 4 ? 10 : 9));
+      const segSize = opts.raw ? 12 : 2;
+      const dataXml = opts.dataless ? "" : `<Data>${Buffer.alloc(segSize).toString("base64")}</Data>`;
+      return parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-07B0"${opts.minEts ? ` MinEtsVersion="${opts.minEts}"` : ""} DefaultLanguage="en-US" Name="IdleUnionUserFacing">
+<Static><Code><RelativeSegment Id="${A}_RS-04-00000" Name="main" LoadStateMachine="4" Size="${segSize}" Offset="0">${dataXml}</RelativeSegment></Code>
+<ParameterTypes>
+  <ParameterType Id="${A}_PT-4"><TypeNumber SizeInBit="4" Type="unsignedInt" minInclusive="0" maxInclusive="15"/></ParameterType>
+  <ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType>
+  <ParameterType Id="${A}_PT-RAW"><TypeRawData MaxSize="4"/></ParameterType>
+</ParameterTypes>
+<Parameters>
+  <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="0"/></Parameter>
+  <Union SizeInBit="${opts.raw ? 64 : 8}"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/>
+    <Parameter Id="${P(2)}" Name="u1" ParameterType="${typeRef}"${opts.patchAlways ? ' LegacyPatchAlways="true"' : ""} Text="u1" Value="${val}" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+  </Union>
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${R(1)}" RefId="${P(1)}"/>
+  <ParameterRef Id="${R(2)}" RefId="${P(2)}"/>
+  ${opts.secondUnrejectedRef ? `<ParameterRef Id="${R(2)}2" RefId="${P(2)}"/>` : ""}
+</ParameterRefs>
+${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/>${opts.rejected ? `<choose ParamRefId="${R(1)}"><when test="2"><ParameterRefRef RefId="${R(2)}"/></when></choose>` : ""}</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+    };
+    // Proven: System B "None" + rejected branch keeps <Data> template unowned (Alre M-0088_A-7315-11-401D-O0048 UP-60/UP-62).
+    const kept4 = relative(mk({ option: "None", minEts: "5.0", rejected: true, bits: 4, val: 10 }));
+    expect(hex(kept4)).toBe("0100");
+    expect(kept4.owned).toEqual([0xff, 0]);
+    // Proven: System B no option + MinEtsVersion 5.0 writes and owns the default (GVS AMMA).
+    const written = relative(mk({ minEts: "5.0", rejected: true, bits: 4, val: 10 }));
+    expect(hex(written)).toBe("01a0");
+    expect(written.owned).toEqual([0xff, 0xf0]);
+    // Unproven: System B "None" with unrejected ref (in no block) or mixed rejected + unrejected refs refuses.
+    expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: false }))).toThrow(refused(new RegExp(`${R(2)} .*"None"`)));
+    expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: true, secondUnrejectedRef: true }))).toThrow(refused(new RegExp(`${R(2)} .*"None"`)));
+    // Unproven: System B "Background", MinEtsVersion 4.0 / 3.0f / unset, or LegacyPatchAlways refuse where default != template.
+    expect(() => relative(mk({ option: "Background", minEts: "5.0", rejected: true }))).toThrow(refused(/"Background"/));
+    expect(() => relative(mk({ minEts: "4.0", rejected: true }))).toThrow(refused(/hidden union default.*MinEtsVersion "4\.0"/));
+    expect(() => relative(mk({ minEts: "3.0f", rejected: true }))).toThrow(refused(/MinEtsVersion "3\.0f"/));
+    expect(() => relative(mk({ rejected: true }))).toThrow(refused(/MinEtsVersion not declared/));
+    expect(() => relative(mk({ minEts: "5.0", rejected: true, patchAlways: true }))).toThrow(refused(/LegacyPatchAlways union default/));
+    expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: false, patchAlways: true }))).toThrow(refused(/LegacyPatchAlways union default/));
+    // Agreeing default (0 == <Data> 00) does not refuse.
+    expect(hex(relative(mk({ option: "Background", minEts: "5.0", rejected: true, val: 0 })))).toBe("0100");
+    expect(hex(relative(mk({ minEts: "4.0", rejected: true, val: 0 })))).toBe("0100");
+    // Dataless segment with fullFill=0xFF refuses unrejected default 0 under "None" (0x00 != 0xFF), passes without fullFill.
+    expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: false, val: 0, dataless: true }), false, 0xff)).toThrow(refused(new RegExp(`${R(2)} at offset 1`)));
+    expect(hex(relative(mk({ option: "None", minEts: "5.0", rejected: false, val: 0, dataless: true })))).toBe("0100");
+    // TypeRawData idle union default: kept at template under "None" rejected, refused otherwise.
+    expect(relative(mk({ option: "None", minEts: "5.0", rejected: true, raw: true })).owned.slice(1)).toEqual(new Array(11).fill(0));
+    expect(() => relative(mk({ minEts: "5.0", rejected: true, raw: true }))).toThrow(refused(/raw-data union default/));
+    expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: false, raw: true }))).toThrow(refused(/raw-data union default/));
+    // Read-back skips unproven idle user-facing union default in hiddenRefused (not codec refused),
+    // both with ownIdleUnionDefaults and in readDevice's ownIdleUnionDefaults=false mode.
+    const rb = relative(mk({ option: "None", minEts: "5.0", rejected: false }), true);
+    expect(hex(rb)).toBe("0100");
+    expect(rb.owned).toEqual([0xff, 0]);
+    expect(rb.refused.size).toBe(0);
+    expect(rb.hiddenRefused.has(R(2))).toBe(true);
+    const rbReadDevice = buildRelativeSegmentTarget(mk({ option: "None", minEts: "5.0", rejected: false }), new Map(), 4, { textRefusals: "skip" })!;
+    expect(hex(rbReadDevice)).toBe("0100");
+    expect(rbReadDevice.owned).toEqual([0xff, 0]);
+    expect(rbReadDevice.hiddenRefused.has(R(2))).toBe(true);
+    // And readDevice's ownIdleUnionDefaults=false mode still leaves proven idle unions unowned.
+    const rbProven = buildRelativeSegmentTarget(mk({ minEts: "5.0", rejected: true, bits: 4, val: 10 }), new Map(), 4, { textRefusals: "skip" })!;
+    expect(hex(rbProven)).toBe("0100");
+    expect(rbProven.owned).toEqual([0xff, 0]);
+    expect(rbProven.hiddenRefused.size).toBe(0);
+
+    // Stale stored project values on an inactive idle union ref never bypass or trigger unproven refusals:
+    // the check compares the declared default against the segment template.
+    expect(() => buildRelativeSegmentTarget(mk({ option: "Background", minEts: "5.0", rejected: true, val: 9 }), new Map([[R(2), "0"]]), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(refused(/"Background"/));
+    expect(hex(buildRelativeSegmentTarget(mk({ option: "Background", minEts: "5.0", rejected: true, val: 0 }), new Map([[R(2), "5"]]), 4, { ownIdleUnionDefaults: true })!)).toBe("0100");
+
+    // Mixed-access user-facing idle union under "None" where the rejected ReadWrite ref matches template (0)
+    // and an unplaced Access="None" sibling ref holds a differing default (9): still refuses.
+    const mixedAccessDiff = parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="MixedIdleNone">
+<Static><Code><RelativeSegment Id="${A}_RS-04-00000" Name="main" LoadStateMachine="4" Size="2" Offset="0"><Data>AAA=</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType></ParameterTypes>
+<Parameters>
+  <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="0"/></Parameter>
+  <Union SizeInBit="8"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/>
+    <Parameter Id="${P(2)}" Name="u1" ParameterType="${A}_PT-8" Text="u1" Value="9" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+  </Union>
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${R(1)}" RefId="${P(1)}"/>
+  <ParameterRef Id="${R(2)}" RefId="${P(2)}" Value="0"/>
+  <ParameterRef Id="${R(2)}none" RefId="${P(2)}" Access="None"/>
+</ParameterRefs>
+<Options DownloadInvisibleParameters="None"/>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/><choose ParamRefId="${R(1)}"><when test="2"><ParameterRefRef RefId="${R(2)}"/></when></choose></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+    expect(() => relative(mixedAccessDiff)).toThrow(refused(new RegExp(`${R(2)}none .*"None"`)));
+    expect(relative(mixedAccessDiff, true).hiddenRefused.has(`${R(2)}none`)).toBe(true);
+
+    // An overlapping inactive LegacyPatchAlways plain default (0x02) must not mask an unproven unrejected
+    // idle union default (0x09) on the same byte under "None".
+    const overlapLegacy = parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="OverlapLegacy">
+<Static><Code><RelativeSegment Id="${A}_RS-04-00000" Name="main" LoadStateMachine="4" Size="2" Offset="0"><Data>AAA=</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType></ParameterTypes>
+<Parameters>
+  <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="0"/></Parameter>
+  <Parameter Id="${P(3)}" Name="lpa" ParameterType="${A}_PT-8" Text="lpa" Value="2" LegacyPatchAlways="true"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/></Parameter>
+  <Union SizeInBit="8"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/>
+    <Parameter Id="${P(2)}" Name="u1" ParameterType="${A}_PT-8" Text="u1" Value="9" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+  </Union>
+</Parameters>
+<ParameterRefs><ParameterRef Id="${R(1)}" RefId="${P(1)}"/><ParameterRef Id="${R(2)}" RefId="${P(2)}"/><ParameterRef Id="${R(3)}" RefId="${P(3)}"/></ParameterRefs>
+<Options DownloadInvisibleParameters="None"/>
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+    expect(() => relative(overlapLegacy)).toThrow(refused(new RegExp(`${R(2)} at offset 1 .*"None"`)));
+  });
+
+  test("System 7 (AbsoluteSegment) idle DefaultUnionParameter keeps template under \"Background\" and refuses under unproven rules", () => {
+    const mkAbs = (option?: string, minEts = "5.0", val = 9) => parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-0705" MinEtsVersion="${minEts}" DefaultLanguage="en-US" Name="AbsIdleUnion">
+<Static><Code><AbsoluteSegment Id="${A}_AS-0100" Address="256" Size="2"><Data>AAA=</Data></AbsoluteSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType></ParameterTypes>
+<Parameters>
+  <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_AS-0100" Offset="0" BitOffset="0"/></Parameter>
+  <Union SizeInBit="8"><Memory CodeSegment="${A}_AS-0100" Offset="1" BitOffset="0"/>
+    <Parameter Id="${P(2)}" Name="u1" ParameterType="${A}_PT-8" Text="u1" Value="${val}" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+  </Union>
+</Parameters>
+<ParameterRefs><ParameterRef Id="${R(1)}" RefId="${P(1)}"/><ParameterRef Id="${R(2)}" RefId="${P(2)}"/></ParameterRefs>
+${option ? `<Options DownloadInvisibleParameters="${option}"/>` : ""}
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/><choose ParamRefId="${R(1)}"><when test="2"><ParameterRefRef RefId="${R(2)}"/></when></choose></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+    // Proven System 7 "Background": keeps <Data>.
+    const kept = absolute(mkAbs("Background"));
+    expect(hex(kept)).toBe("0100");
+    expect(kept.owned).toEqual([0xff, 0]);
+    // Unproven System 7 no option MinEtsVersion 5.0 or "None": refuses where default != <Data>.
+    expect(() => absolute(mkAbs(undefined, "5.0"))).toThrow(refused(/hidden union member/));
+    expect(() => absolute(mkAbs("None", "5.0"))).toThrow(refused(/"None"/));
+    expect(hex(absolute(mkAbs(undefined, "5.0", 0)))).toBe("0100");
+    // Read-back skips and records hiddenRefused.
+    const rb = absolute(mkAbs(undefined, "5.0"), true);
+    expect(hex(rb)).toBe("0100");
+    expect(rb.hiddenRefused.has(R(2))).toBe(true);
   });
 
   test("mixed Parameter/@Access=\"None\" + ParameterRef/@Access=\"ReadWrite\" and mixed-access multi-ref parameters refuse conservatively on unproven combinations", () => {
