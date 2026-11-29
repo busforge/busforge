@@ -611,19 +611,27 @@ function parseTypes(staticKids: ONode[]): Map<string, CfgType> {
     // mis-decode every unsigned value >= 128 as negative on read-back.
     const typeAttr = String(ia.Type ?? "").toLowerCase();
     // A TypeFloat carries no SizeInBit; its width lives in the Encoding: "IEEE-754 Single"
-    // is a 4-byte IEEE float (DPT-14), "DPT 9" the 2-byte KNX float. Defaulting every
-    // encoding to 16 silently mis-encoded IEEE-754 params as DPT-9 (hardware-observed on the
-    // OpenKNX RaumController: Latitude 50.115 was written as a garbage half-float instead of
-    // 0x42487625). The codec keys IEEE vs DPT-9 off sizeInBit (32 vs 16), so the width must be
-    // right here. An explicit SizeInBit, if ever present, still wins.
-    const floatWidth = String(ia.Encoding ?? "").includes("IEEE-754 Single") ? 32 : 16;
+    // is a 4-byte IEEE float (DPT-14), "IEEE-754 Double" is 8 bytes (64-bit, refused by the codec),
+    // and "DPT 9" is the 2-byte KNX float. Any other or missing encoding yields 0 (unknown width) so
+    // checkParamLayout / encode refuse it rather than silently encoding a Double as DPT-9.
+    // An explicit SizeInBit, if ever present, still wins.
+    const floatEnc = String(ia.Encoding ?? "").trim();
+    const floatWidth = floatEnc === "IEEE-754 Single" ? 32
+      : floatEnc === "IEEE-754 Double" ? 64
+        : floatEnc === "DPT 9" ? 16
+          : 0;
+    // TypeIPAddress leaves SizeInBit unset; IPv4 (default or Version="IPv4") is 32 bits,
+    // IPv6 is 128 bits (refused by the codec), and any other version is unknown (0). An explicit
+    // SizeInBit still wins so non-32-bit declarations reach the layout validator and refuse loudly.
+    const ipWidth = ia.Version === undefined || ia.Version === "IPv4" ? 32
+      : ia.Version === "IPv6" ? 128
+        : 0;
     const rawMaxSize = tag === "TypeRawData" && ia.MaxSize !== undefined
       ? (/^\d+$/.test(ia.MaxSize) ? Number(ia.MaxSize) : NaN)
       : undefined;
     out.set(id, {
       id, base, kind: tag,
-      // IP host address is 4 bytes; ETS leaves SizeInBit unset, so pin it to 32.
-      sizeInBit: base === "IPAddress" ? 32 : Number(ia.SizeInBit ?? (base === "Float" ? floatWidth : 0)),
+      sizeInBit: Number(ia.SizeInBit ?? (base === "IPAddress" ? ipWidth : base === "Float" ? floatWidth : 0)),
       ...(rawMaxSize !== undefined ? { maxSize: rawMaxSize } : {}),
       signed: typeAttr.includes("signed") && !typeAttr.includes("unsigned"),
       enums,

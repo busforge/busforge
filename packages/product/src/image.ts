@@ -1,4 +1,4 @@
-import type { AppModel, ParamType } from "./application.ts";
+import type { AppModel, ParamBase, ParamType } from "./application.ts";
 import { ProductError } from "./errors.ts";
 import { maskInfo } from "./masks.ts";
 
@@ -21,7 +21,7 @@ export function buildParameterImage(model: AppModel, lsm: number, instanceValues
     const v = instanceValues.get(ref.id) ?? param.value;
     if (v === undefined) continue;
     const type = model.types.get(param.typeId);
-    if (!type || (type.base !== "Time" && type.base !== "RawData" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
+    if (!type || (type.base !== "Time" && type.base !== "RawData" && type.base !== "Float" && type.base !== "IPAddress" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
     if (type.base === "RawData" && (lsm !== 4 || maskInfo(model.mask).family !== "system-b")) {
       throw new ProductError("PARAM_RAW_DATA_UNSUPPORTED", `TypeRawData parameter ${param.id} on ${maskInfo(model.mask).family} LSM ${lsm}: no ETS download shows TypeRawData outside System B LSM 4`);
     }
@@ -35,11 +35,17 @@ export function buildParameterImage(model: AppModel, lsm: number, instanceValues
 // up with what buildParameterImage would write. Types the codec does not represent
 // (a colour outside the RGB space, other) or layouts encode() would refuse are
 // skipped (left to the caller's existing value). Keyed by ParameterRef id.
-export function decodeParameterImage(model: AppModel, lsm: number, img: Buffer): Map<string, string> {
+export function decodeParameterImage(
+  model: AppModel,
+  lsm: number,
+  img: Buffer,
+  opts: { requireCodeSegment?: boolean } = {},
+): Map<string, string> {
   const out = new Map<string, string>();
   for (const ref of model.refs.values()) {
     const param = model.params.get(ref.paramId);
     if (!param || param.offset === undefined) continue;
+    if (opts.requireCodeSegment && !param.codeSegment) continue;
     if (param.codeSegment && model.segments.find((s) => s.id === param.codeSegment)?.lsm !== lsm) continue;
     const type = model.types.get(param.typeId);
     if (!type || (type.base !== "RawData" && (!Number.isFinite(type.sizeInBit) || type.sizeInBit === 0))) continue;
@@ -184,6 +190,91 @@ export const MAX_INT_BYTES = 6;
 // 493B = 11 bits at bit 5), so the width has to follow the field, not the type alone.
 export const byteWidth = (sizeInBit: number, bitOffset = 0): number => Math.max(1, Math.ceil((bitOffset + sizeInBit) / 8));
 
+// Packed TypeTime units whose byte width is proven in ETS captures/downloads (always byte-aligned
+// from bit 0). Value encoding in packedTimeBytes() is proven for a subset of these; dataless image
+// coverage in profiles.ts accepts all of them for declared byte spans.
+export const PROVEN_PACKED_TIME_BITS: Readonly<Record<string, number>> = {
+  PackedDaysHoursMinutesAndSeconds: 24,
+  PackedMinutesSecondsAndMilliseconds: 24,
+  PackedSecondsAndMilliseconds: 16,
+};
+
+// Proven bit widths for byte-oriented Float (16-bit DPT 9, 32-bit IEEE-754 Single) and IPAddress (32-bit IPv4).
+export const PROVEN_FLOAT_BITS: ReadonlySet<number> = new Set([16, 32]);
+export const PROVEN_IP_ADDRESS_BITS = 32;
+
+export type ParamLayoutCheck =
+  | { ok: true; firstByte: number; span: number }
+  | { ok: false; kind: "unknown-width" | "packed-time" | "float-width" | "ip-width" | "unaligned" | "int-too-wide"; reason: string };
+
+// Validate a parameter's proven memory layout (byte-oriented alignment, Float/IPAddress widths,
+// PROVEN_PACKED_TIME_BITS, and MAX_INT_BYTES). Shared by encode()/decode() here and
+// datalessImageCoverage() in profiles.ts so both enforce the exact same layout rules.
+// Callers map plain TypeTime units to "Number" and packed TypeTime units to "Time" (with
+// `timeUnit`), and handle TypeRawData separately via validRawMaxSize/rawDataBytes.
+export function checkParamLayout(
+  base: ParamBase,
+  sizeInBit: number,
+  bitOffset: number,
+  timeUnit?: string,
+): ParamLayoutCheck {
+  if (!Number.isInteger(bitOffset) || bitOffset < 0) {
+    return { ok: false, kind: "unaligned", reason: `invalid bit offset ${bitOffset}` };
+  }
+  if (base === "Time") {
+    if (!Number.isInteger(sizeInBit) || sizeInBit <= 0) {
+      return { ok: false, kind: "unknown-width", reason: `unknown width (${sizeInBit} bits)` };
+    }
+    if (bitOffset !== 0 || timeUnit === undefined || PROVEN_PACKED_TIME_BITS[timeUnit] !== sizeInBit) {
+      return {
+        ok: false,
+        kind: "packed-time",
+        reason: `${timeUnit ?? "unknown unit"}, ${sizeInBit} bits at bit offset ${bitOffset} has no ETS-proven packed time layout`,
+      };
+    }
+    return { ok: true, firstByte: 0, span: sizeInBit / 8 };
+  }
+  if (base === "Other" || base === "RawData" || !Number.isInteger(sizeInBit) || sizeInBit <= 0) {
+    return { ok: false, kind: "unknown-width", reason: `unknown width (${sizeInBit} bits)` };
+  }
+  if (base === "Float") {
+    if (!PROVEN_FLOAT_BITS.has(sizeInBit)) {
+      return { ok: false, kind: "float-width", reason: `unsupported float width ${sizeInBit} bits (only 16-bit DPT 9 and 32-bit IEEE-754 Single are proven)` };
+    }
+    if (bitOffset !== 0) {
+      return { ok: false, kind: "unaligned", reason: `unaligned byte-oriented Float (${sizeInBit} bits at bit offset ${bitOffset})` };
+    }
+    return { ok: true, firstByte: 0, span: sizeInBit / 8 };
+  }
+  if (base === "IPAddress") {
+    if (sizeInBit !== PROVEN_IP_ADDRESS_BITS) {
+      return { ok: false, kind: "ip-width", reason: `unsupported IP address width ${sizeInBit} bits (only 32-bit IPv4 is proven)` };
+    }
+    if (bitOffset !== 0) {
+      return { ok: false, kind: "unaligned", reason: `unaligned byte-oriented IPAddress (${sizeInBit} bits at bit offset ${bitOffset})` };
+    }
+    return { ok: true, firstByte: 0, span: 4 };
+  }
+  if (base === "Color") {
+    if (bitOffset !== 0 || sizeInBit !== 24) {
+      return { ok: false, kind: "unaligned", reason: `unaligned or unsupported colour layout (${sizeInBit} bits at bit offset ${bitOffset}; only 24-bit at bit 0 is proven)` };
+    }
+    return { ok: true, firstByte: 0, span: 3 };
+  }
+  if (base === "Text" || base === "BinaryValue") {
+    if (bitOffset !== 0 || sizeInBit % 8 !== 0) {
+      return { ok: false, kind: "unaligned", reason: `unaligned byte-oriented ${base} (${sizeInBit} bits at bit offset ${bitOffset})` };
+    }
+    return { ok: true, firstByte: 0, span: sizeInBit / 8 };
+  }
+  const firstByte = Math.floor(bitOffset / 8);
+  const span = byteWidth(sizeInBit, bitOffset);
+  if (span > MAX_INT_BYTES) {
+    return { ok: false, kind: "int-too-wide", reason: `integer spanning ${span} bytes (> ${MAX_INT_BYTES})` };
+  }
+  return { ok: true, firstByte, span };
+}
+
 // The config-layer types encode() can represent in the parameter image. MUST stay in sync with
 // encode() below: everything else (a colour outside the RGB space, Other) writes nothing
 // and therefore is never programmed by a flash. Consumers use this to avoid claiming
@@ -258,9 +349,10 @@ function charsText(type: ParamType, chars: Buffer): string | undefined {
 
 export function textBytes(type: ParamType, offset: number, bit: number, valStr: string): Buffer {
   const where = `text parameter type ${type.id} at offset ${offset}`;
-  if (bit !== 0 || type.sizeInBit % 8 !== 0) throw new ProductError("PARAM_TEXT_UNSUPPORTED", `a ${where}: a ${type.sizeInBit}-bit field at bit ${bit} has no known byte layout`);
+  const layout = checkParamLayout("Text", type.sizeInBit, bit);
+  if (!layout.ok) throw new ProductError("PARAM_TEXT_UNSUPPORTED", `a ${where}: a ${type.sizeInBit}-bit field at bit ${bit} has no known byte layout`);
   const chars = textChars(type, where, valStr);
-  const size = type.sizeInBit / 8;
+  const size = layout.span;
   if (chars.length > size) throw new ProductError("PARAM_TEXT_TOO_LONG", `a ${where}: "${valStr}" takes ${chars.length} bytes, the field holds ${size}`);
   if (chars.length === size && type.zeroTerminate) throw new ProductError("PARAM_TEXT_TOO_LONG", `a ${where}: "${valStr}" fills the ${size}-byte field of an application that stores its texts with a closing zero; it holds at most ${size - 1} characters`);
   const field = Buffer.alloc(size);
@@ -282,7 +374,8 @@ export function textBytes(type: ParamType, offset: number, bit: number, valStr: 
 // byte, or one in an application with little-endian parameters: those are refused.
 function colorBytes(type: ParamType, offset: number, bit: number, valStr: string): Buffer {
   if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a colour parameter in an application with little-endian parameters (offset ${offset}): its byte layout is not known`);
-  if (bit !== 0) throw new ProductError("PARAM_COLOR_UNSUPPORTED", `a colour parameter at bit ${bit} of offset ${offset}: no ETS download shows a colour that does not start at a byte`);
+  const layout = checkParamLayout("Color", type.sizeInBit, bit);
+  if (!layout.ok) throw new ProductError("PARAM_COLOR_UNSUPPORTED", `a colour parameter at bit ${bit} of offset ${offset}: ${layout.reason}`);
   const m = /^#([0-9A-Fa-f]{6})$/.exec(valStr);
   if (!m) throw new ProductError("PARAM_VALUE_OUT_OF_RANGE", `colour value "${valStr}" is not an RGB colour #RRGGBB`);
   return Buffer.from(m[1], "hex");
@@ -293,7 +386,8 @@ function binaryValueBytes(type: ParamType, offset: number, bit: number, valStr: 
   if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a ${where} in an application with little-endian parameters: its byte layout is not known`);
   const bytes = type.binaryValues?.get(Number(valStr));
   if (!bytes) throw new ProductError("PARAM_BINARY_VALUE_UNDECLARED", `${where}: no enumeration declares bytes for the value "${valStr}"`);
-  if (bit !== 0 || type.sizeInBit !== bytes.length * 8) {
+  const layout = checkParamLayout("BinaryValue", type.sizeInBit, bit);
+  if (!layout.ok || layout.span !== bytes.length) {
     throw new ProductError("PARAM_BINARY_VALUE_UNDECLARED", `${where}: the enumeration's ${bytes.length} bytes do not fill the type's ${type.sizeInBit} bits from bit 0 (bit offset ${bit})`);
   }
   return bytes;
@@ -324,8 +418,9 @@ function packedTimeBytes(type: ParamType, offset: number, bit: number, valStr: s
   if (unit !== "PackedDaysHoursMinutesAndSeconds" && unit !== "PackedMinutesSecondsAndMilliseconds") {
     throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: no ETS download shows how unit "${unit ?? ""}" is encoded`);
   }
-  if (bit !== 0 || type.sizeInBit !== 24) {
-    throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: a ${type.sizeInBit}-bit field at bit ${bit} has no ETS-proven byte layout (only 24-bit at bit 0 is shown)`);
+  const layout = checkParamLayout("Time", type.sizeInBit, bit, unit);
+  if (!layout.ok) {
+    throw new ProductError("PARAM_TIME_UNSUPPORTED", `a ${where}: a ${type.sizeInBit}-bit field at bit ${bit} has no ETS-proven byte layout (only ${PROVEN_PACKED_TIME_BITS[unit]}-bit at bit 0 is shown)`);
   }
   const trimmed = valStr.trim();
   const v = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
@@ -418,26 +513,30 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
   }
   if (type.base === "IPAddress") {
     if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `an IP address parameter in an application with little-endian parameters (offset ${offset}): its byte layout is not known`);
+    const layout = checkParamLayout("IPAddress", type.sizeInBit, bit);
+    if (!layout.ok) {
+      throw new ProductError("PARAM_IP_ADDRESS_UNSUPPORTED", `IP address parameter type ${type.id} at offset ${offset}: ${layout.reason}`);
+    }
     const octets = parseIPv4(valStr);
-    if (!octets || offset + 4 > img.length) return false; // malformed/short: own nothing
+    if (!octets || !Number.isInteger(offset) || offset < 0 || offset + layout.span > img.length) return false; // malformed/short: own nothing
     for (let i = 0; i < 4; i++) img[offset + i] = octets[i]; // 4 bytes, big-endian (a.b.c.d)
     return true;
   }
   if (type.base === "Color") {
     const bytes = colorBytes(type, offset, bit, valStr);
-    if (offset + bytes.length > img.length) throw new ProductError("PARAM_COLOR_UNSUPPORTED", `colour parameter type ${type.id} at offset ${offset}: its 3 bytes reach past the ${img.length}-byte segment`);
+    if (!Number.isInteger(offset) || offset < 0 || offset + bytes.length > img.length) throw new ProductError("PARAM_COLOR_UNSUPPORTED", `colour parameter type ${type.id} at offset ${offset}: its 3 bytes reach past the ${img.length}-byte segment`);
     bytes.copy(img, offset);
     return true;
   }
   if (type.base === "Text") {
     const bytes = textBytes(type, offset, bit, valStr);
-    if (offset + bytes.length > img.length) throw new ProductError("PARAM_TEXT_UNSUPPORTED", `text parameter type ${type.id} at offset ${offset}: its ${bytes.length} bytes reach past the ${img.length}-byte segment`);
+    if (!Number.isInteger(offset) || offset < 0 || offset + bytes.length > img.length) throw new ProductError("PARAM_TEXT_UNSUPPORTED", `text parameter type ${type.id} at offset ${offset}: its ${bytes.length} bytes reach past the ${img.length}-byte segment`);
     bytes.copy(img, offset);
     return true;
   }
   if (type.base === "BinaryValue") {
     const bytes = binaryValueBytes(type, offset, bit, valStr);
-    if (offset + bytes.length > img.length) throw new ProductError("PARAM_BINARY_VALUE_UNDECLARED", `BinaryValue parameter type ${type.id} at offset ${offset}: its ${bytes.length} bytes reach past the ${img.length}-byte segment`);
+    if (!Number.isInteger(offset) || offset < 0 || offset + bytes.length > img.length) throw new ProductError("PARAM_BINARY_VALUE_UNDECLARED", `BinaryValue parameter type ${type.id} at offset ${offset}: its ${bytes.length} bytes reach past the ${img.length}-byte segment`);
     bytes.copy(img, offset);
     return true;
   }
@@ -451,14 +550,15 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
   }
   if (type.base === "Float") {
     if (type.littleEndian) throw new ProductError("PARAM_BYTE_ORDER_UNSUPPORTED", `a float parameter in an application with little-endian parameters (offset ${offset}): its byte layout is not known`);
+    const layout = checkParamLayout("Float", type.sizeInBit, bit);
+    if (!layout.ok) {
+      throw new ProductError("PARAM_FLOAT_UNSUPPORTED", `float parameter type ${type.id} at offset ${offset}: ${layout.reason}`);
+    }
     const v = Number(valStr);
-    if (!Number.isFinite(v)) return false;
-    if (type.sizeInBit === 32) { if (offset + 4 <= img.length) { img.writeFloatBE(v, offset); return true; } return false; } // DPT 14 (IEEE-754 Single)
-    if (type.sizeInBit === 16) { if (offset + 2 <= img.length) { img.writeUInt16BE(encodeDpt9(v), offset); return true; } return false; } // DPT 9
-    // The two KNX TypeFloat encodings are exactly these (Encoding "IEEE-754 Single"/"DPT 9",
-    // sized in appconfig). Any other width is a float codec we do not have (e.g. an IEEE-754
-    // Double); refuse to own the bytes rather than silently writing a wrong-sized value.
-    return false;
+    if (!Number.isFinite(v) || !Number.isInteger(offset) || offset < 0 || offset + layout.span > img.length) return false;
+    if (type.sizeInBit === 32) { img.writeFloatBE(v, offset); return true; } // DPT 14 (IEEE-754 Single)
+    img.writeUInt16BE(encodeDpt9(v), offset); // DPT 9 (16-bit)
+    return true;
   }
   // Only Value (enum/restriction) and Number (including plain-unit TypeTime) are integer-coded
   // into the image. Other types are NOT represented in the parameter image, so they must not be
@@ -468,9 +568,13 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
   if (!Number.isFinite(v)) return false;
 
   const { sizeInBit } = type;
-  const span = byteWidth(sizeInBit, bit);
-  if (span > MAX_INT_BYTES) throw new Error(`integer parameter wider than 48 bits not supported (${sizeInBit} bits at offset ${offset})`);
-  if (offset + span > img.length) return false;
+  const layout = checkParamLayout(type.base, sizeInBit, bit);
+  if (!layout.ok) {
+    if (layout.kind === "int-too-wide") throw new Error(`integer parameter wider than 48 bits not supported (${sizeInBit} bits at offset ${offset})`);
+    return false;
+  }
+  const { span } = layout;
+  if (!Number.isInteger(offset) || offset < 0 || offset + span > img.length) return false;
 
   // A value outside its declared type is corrupt input. Masking it into the field would put
   // silently wrong bits on the device, so refuse; the old code got a RangeError out of the
@@ -509,21 +613,25 @@ export function encode(img: Buffer, offset: number, bit: number, type: ParamType
 // anything not represented in the image (color/other, or a layout the encoder
 // would refuse). Read-back is best-effort, so it skips rather than throws.
 function decode(img: Buffer, offset: number, bit: number, type: ParamType): string | undefined {
-  if (!Number.isFinite(offset)) return undefined;
+  if (!Number.isInteger(offset) || offset < 0) return undefined;
   if (type.base === "IPAddress") {
-    if (offset + 4 > img.length) return undefined;
+    if (type.littleEndian) return undefined; // mirror encode's refusal
+    const layout = checkParamLayout("IPAddress", type.sizeInBit, bit);
+    if (!layout.ok || offset + layout.span > img.length) return undefined;
     return `${img[offset]}.${img[offset + 1]}.${img[offset + 2]}.${img[offset + 3]}`;
   }
   if (type.base === "Color") {
-    if (type.littleEndian || bit !== 0 || offset + 3 > img.length) return undefined; // mirror encode's refusal
+    const layout = checkParamLayout("Color", type.sizeInBit, bit);
+    if (type.littleEndian || !layout.ok || offset + 3 > img.length) return undefined; // mirror encode's refusal
     return `#${img.subarray(offset, offset + 3).toString("hex").toUpperCase()}`;
   }
   if (type.base === "Text") {
     // The characters before the first zero byte, every byte after it zero, or a field of characters
     // without a zero where the application does not terminate its texts; any other field (bytes its
     // text encoding does not take, bytes behind the zero) decodes to nothing, as encode would not write it.
-    const size = type.sizeInBit / 8;
-    if (bit !== 0 || !Number.isInteger(size) || offset + size > img.length) return undefined;
+    const layout = checkParamLayout("Text", type.sizeInBit, bit);
+    if (!layout.ok || offset + layout.span > img.length) return undefined;
+    const size = layout.span;
     const field = img.subarray(offset, offset + size);
     const zero = field.indexOf(0);
     if (zero < 0 && type.zeroTerminate) return undefined;
@@ -532,15 +640,17 @@ function decode(img: Buffer, offset: number, bit: number, type: ParamType): stri
     return textOfChars(type, field.subarray(0, end));
   }
   if (type.base === "BinaryValue") {
-    if (type.littleEndian || bit !== 0) return undefined; // mirror encode's refusal
+    const layout = checkParamLayout("BinaryValue", type.sizeInBit, bit);
+    if (type.littleEndian || !layout.ok) return undefined; // mirror encode's refusal
     for (const [v, bytes] of type.binaryValues ?? []) {
-      if (type.sizeInBit === bytes.length * 8 && offset + bytes.length <= img.length && img.subarray(offset, offset + bytes.length).equals(bytes)) return String(v);
+      if (layout.span === bytes.length && offset + bytes.length <= img.length && img.subarray(offset, offset + bytes.length).equals(bytes)) return String(v);
     }
     return undefined;
   }
   if (type.base === "Time") {
     const unit = type.timeUnit;
-    if (type.littleEndian || bit !== 0 || type.sizeInBit !== 24 || !Number.isInteger(offset) || offset < 0 || offset + 3 > img.length) return undefined; // mirror encode's refusal
+    const layout = checkParamLayout("Time", type.sizeInBit, bit, unit);
+    if (type.littleEndian || !layout.ok || offset + layout.span > img.length) return undefined; // mirror encode's refusal
     if (unit === "PackedDaysHoursMinutesAndSeconds") {
       const sec = img[offset], min = img[offset + 1], hr = img[offset + 2];
       if (sec >= 60 || min >= 60 || hr >= 24) return undefined;
@@ -554,21 +664,23 @@ function decode(img: Buffer, offset: number, bit: number, type: ParamType): stri
   if (type.base === "RawData") {
     const maxSize = type.maxSize;
     if (type.littleEndian || bit !== 0 || !validRawMaxSize(maxSize)) return undefined;
-    if (!Number.isInteger(offset) || offset < 0 || offset + 4 > img.length) return undefined;
+    if (offset + 4 > img.length) return undefined;
     const len = img.readUInt32BE(offset);
     if (len > maxSize || offset + 4 + len > img.length) return undefined;
     return img.subarray(offset + 4, offset + 4 + len).toString("base64");
   }
   if (type.base === "Float") {
     if (type.littleEndian) return undefined; // mirror encode's refusal
-    if (type.sizeInBit === 32) return offset + 4 > img.length ? undefined : String(img.readFloatBE(offset));
-    if (type.sizeInBit === 16) return offset + 2 > img.length ? undefined : String(decodeDpt9(img.readUInt16BE(offset)));
-    return undefined; // unknown float width: no codec (mirrors encode's refusal)
+    const layout = checkParamLayout("Float", type.sizeInBit, bit);
+    if (!layout.ok || offset + layout.span > img.length) return undefined;
+    if (type.sizeInBit === 32) return String(img.readFloatBE(offset));
+    return String(decodeDpt9(img.readUInt16BE(offset)));
   }
   if (type.base !== "Value" && type.base !== "Number") return undefined; // other
   const { sizeInBit } = type;
-  const span = byteWidth(sizeInBit, bit);
-  if (span > MAX_INT_BYTES || offset + span > img.length) return undefined; // mirror encode's refusal
+  const layout = checkParamLayout(type.base, sizeInBit, bit);
+  if (!layout.ok || offset + layout.span > img.length) return undefined; // mirror encode's refusal
+  const { span } = layout;
   const range = 2 ** sizeInBit;
   if (type.littleEndian && span > 1) {
     if (bit !== 0 || sizeInBit % 8 !== 0) return undefined; // mirror encode's refusal

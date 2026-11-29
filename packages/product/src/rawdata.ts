@@ -31,11 +31,11 @@ export function refuseRawDataWrites(
 ): void {
   if (![...app.types.values()].some((t) => t.kind === "TypeRawData")) return;
   const currentModel = toAppModel(app, { includeUnions: true, instances });
-  // Written by the relative image: a TypeRawData parameter in no code segment or in the parameter segment (LSM 4).
+  // Written by the relative image: a TypeRawData parameter in the parameter segment (LSM 4).
   const encoded = (ref: string) => {
     const p = currentModel.params.get(currentModel.refs.get(ref)?.paramId ?? "");
     return relativeWritten && !!p && currentModel.types.get(p.typeId)?.base === "RawData"
-      && (!p.codeSegment || currentModel.segments.find((s) => s.id === p.codeSegment)?.lsm === 4);
+      && !!p.codeSegment && currentModel.segments.find((s) => s.id === p.codeSegment)?.lsm === 4;
   };
   const isCustomerAdjustable = (ref: string) => {
     const bareRef = ref.replace(/_M-\d+_MI-\d+/, "");

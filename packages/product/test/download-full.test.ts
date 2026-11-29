@@ -2,7 +2,8 @@ import { test, expect, describe, setDefaultTimeout } from "bun:test";
 import { LSM, STATE, crc16Ccitt, crc16CcittFalse, type KnxDevice } from "@busforge/knx";
 import {
   parseAppConfig, parseLoadProcedures, classify, buildDeviceConfig, buildComObjectTable,
-  buildRelativeSegmentTarget, buildGroupTables, fullDownloadImageCoverage, fullDownloadParamImage, type ComObjectLink,
+  buildAbsoluteSegmentTargets, buildRelativeSegmentTarget, buildGroupTables, decodeParameterImage,
+  fullDownloadImageCoverage, fullDownloadParamImage, toAppModel, type ComObjectLink,
 } from "@busforge/product";
 import { catalogueXml } from "../../../tools/corpus.ts";
 import { corpusDescribe } from "../../../tools/corpus-test.ts";
@@ -691,7 +692,7 @@ describe("System B full download image coverage on dataless segments", () => {
     minEts?: string | null;
     fill?: string;
     includeGapParam?: boolean;
-    extraType?: "int" | "int48" | "int64" | "color" | "hsv" | "rgbw" | "raw" | "none" | "frac" | "other" | "text" | "textOdd" | "float" | "packedHms24" | "packedMsm24" | "packedSm16" | "packedHms16" | "packedSm24" | "packedUnknown";
+    extraType?: "int" | "int48" | "int64" | "color" | "hsv" | "rgbw" | "raw" | "none" | "frac" | "other" | "text" | "textOdd" | "float" | "float64" | "ip" | "ip6" | "ip128" | "packedHms24" | "packedMsm24" | "packedSm16" | "packedHms16" | "packedSm24" | "packedUnknown";
     extraBitOffset?: number;
     extraOffset?: number;
     preferPartial?: boolean;
@@ -724,7 +725,15 @@ describe("System B full download image coverage on dataless segments", () => {
                       ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeText SizeInBit="12"/></ParameterType>`
                       : opts.extraType === "float"
                         ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeFloat Encoding="DPT 9" minInclusive="0" maxInclusive="100"/></ParameterType>`
-                        : opts.extraType === "int48"
+                        : opts.extraType === "float64"
+                          ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeFloat Encoding="IEEE-754 Double"/></ParameterType>`
+                          : opts.extraType === "ip"
+                            ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeIPAddress AddressType="HostAddress"/></ParameterType>`
+                            : opts.extraType === "ip6"
+                              ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeIPAddress AddressType="HostAddress" Version="IPv6"/></ParameterType>`
+                              : opts.extraType === "ip128"
+                                ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeIPAddress AddressType="HostAddress" SizeInBit="128"/></ParameterType>`
+                                : opts.extraType === "int48"
                           ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="48" Type="unsignedInt" minInclusive="0" maxInclusive="281474976710655"/></ParameterType>`
                           : opts.extraType === "int64"
                             ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="64" Type="unsignedInt" minInclusive="0" maxInclusive="18446744073709551615"/></ParameterType>`
@@ -922,13 +931,19 @@ ${moduleDefs}
       const cfg = parseAppConfig(makeXml({ dip: "Background", extraType }));
       refuseMsg(() => fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unknown width/);
     }
-    // Unaligned byte-oriented parameters (TypeColor/TypeText/TypeFloat at non-zero bit offset, or non-byte-multiple TypeText): refuse.
-    for (const extraType of ["color", "text", "float"] as const) {
+    // Unaligned byte-oriented parameters (TypeColor/TypeText/TypeFloat/TypeIPAddress at non-zero bit offset, or non-byte-multiple TypeText) and unsupported Float width: refuse.
+    for (const extraType of ["color", "text", "float", "ip"] as const) {
       const cfg = parseAppConfig(makeXml({ dip: "Background", extraType, extraBitOffset: 1 }));
       refuseMsg(() => fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unaligned byte-oriented/);
     }
     const oddTextCfg = parseAppConfig(makeXml({ dip: "Background", extraType: "textOdd" }));
     refuseMsg(() => fullDownloadImageCoverage(oddTextCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unaligned byte-oriented/);
+    const float64Cfg = parseAppConfig(makeXml({ dip: "Background", extraType: "float64" }));
+    refuseMsg(() => fullDownloadImageCoverage(float64Cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unsupported width 64 bits/);
+    for (const extraType of ["ip6", "ip128"] as const) {
+      const ipCfg = parseAppConfig(makeXml({ dip: "Background", extraType }));
+      refuseMsg(() => fullDownloadImageCoverage(ipCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unsupported width 128 bits/);
+    }
 
     // >6-byte integer (> MAX_INT_BYTES) refused; 6-byte (48-bit) integer accepted.
     const int64Cfg = parseAppConfig(makeXml({ dip: "Background", extraType: "int64" }));
@@ -1010,5 +1025,200 @@ ${moduleDefs}
     refuseMsg(() => classify(maskCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: maskProc, unitHoldsApplication: true, unitMemory }), /<Mask> without <Data>/);
     const bgCfg = parseAppConfig(makeXml({ dip: "Background" }));
     refuseMsg(() => fullDownloadImageCoverage(bgCfg, [0, 0], { fillByte: 0 }), /ownership has 2/);
+  });
+
+  test("refuses unaligned Float/IPAddress and unsupported Float widths in image builds and skips them cleanly on read-back", () => {
+    const floatBit1Xml = makeXml({
+      dip: "None", minEts: "5.0", allActive: true, extraType: "float",
+      extraXml: `<Parameter Id="${APP_ID}_P-F1" Name="f1" ParameterType="${APP_ID}_PT-EXTRA" Text="f1" Value="42"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="1"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-F1_R-1" RefId="${APP_ID}_P-F1"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-F1_R-1"/>`,
+    });
+    const floatBit1Cfg = parseAppConfig(floatBit1Xml);
+    expect(() => buildRelativeSegmentTarget(floatBit1Cfg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_FLOAT_UNSUPPORTED" }));
+    expect(() => classify(floatBit1Cfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(floatBit1Xml) }))
+      .toThrow(expect.objectContaining({ code: "PARAM_FLOAT_UNSUPPORTED" }));
+    const floatBit1Readback = buildRelativeSegmentTarget(floatBit1Cfg, new Map(), 4, { textRefusals: "skip" })!;
+    expect(floatBit1Readback.refused.has(`${APP_ID}_P-F1_R-1`)).toBe(true);
+    expect(floatBit1Readback.owned.slice(30, 33)).toEqual([0, 0, 0]);
+    expect(floatBit1Readback.bytes.subarray(30, 33).toString("hex")).toBe("000000");
+
+    const float64Xml = makeXml({
+      dip: "None", minEts: "5.0", allActive: true, extraType: "float64",
+      extraXml: `<Parameter Id="${APP_ID}_P-F64" Name="f64" ParameterType="${APP_ID}_PT-EXTRA" Text="f64" Value="1.5"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-F64_R-1" RefId="${APP_ID}_P-F64"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-F64_R-1"/>`,
+    });
+    const float64Cfg = parseAppConfig(float64Xml);
+    expect(() => buildRelativeSegmentTarget(float64Cfg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_FLOAT_UNSUPPORTED" }));
+    const float64Readback = buildRelativeSegmentTarget(float64Cfg, new Map(), 4, { textRefusals: "skip" })!;
+    expect(float64Readback.refused.has(`${APP_ID}_P-F64_R-1`)).toBe(true);
+    expect(float64Readback.owned.slice(30, 38)).toEqual(new Array(8).fill(0));
+
+    const ipBit1Xml = makeXml({
+      dip: "None", minEts: "5.0", allActive: true, extraType: "ip",
+      extraXml: `<Parameter Id="${APP_ID}_P-IP1" Name="ip1" ParameterType="${APP_ID}_PT-EXTRA" Text="ip1" Value="203.0.113.1"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="1"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-IP1_R-1" RefId="${APP_ID}_P-IP1"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-IP1_R-1"/>`,
+    });
+    const ipBit1Cfg = parseAppConfig(ipBit1Xml);
+    expect(() => buildRelativeSegmentTarget(ipBit1Cfg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_IP_ADDRESS_UNSUPPORTED" }));
+    const ipBit1Readback = buildRelativeSegmentTarget(ipBit1Cfg, new Map(), 4, { textRefusals: "skip" })!;
+    expect(ipBit1Readback.refused.has(`${APP_ID}_P-IP1_R-1`)).toBe(true);
+    expect(ipBit1Readback.owned.slice(30, 35)).toEqual([0, 0, 0, 0, 0]);
+    expect(ipBit1Readback.bytes.subarray(30, 35).toString("hex")).toBe("0000000000");
+
+    // IPv6 (Version="IPv6") and explicit SizeInBit="128" TypeIPAddress also refuse loudly.
+    for (const extraType of ["ip6", "ip128"] as const) {
+      const cfg = parseAppConfig(makeXml({
+        dip: "None", minEts: "5.0", allActive: true, extraType,
+        extraXml: `<Parameter Id="${APP_ID}_P-IPW" Name="ipw" ParameterType="${APP_ID}_PT-EXTRA" Text="ipw" Value="203.0.113.1"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+        extraRefXml: `<ParameterRef Id="${APP_ID}_P-IPW_R-1" RefId="${APP_ID}_P-IPW"/>`,
+        extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-IPW_R-1"/>`,
+      }));
+      expect(() => buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true }))
+        .toThrow(expect.objectContaining({ code: "PARAM_IP_ADDRESS_UNSUPPORTED" }));
+      expect(buildRelativeSegmentTarget(cfg, new Map(), 4, { textRefusals: "skip" })!.refused.has(`${APP_ID}_P-IPW_R-1`)).toBe(true);
+    }
+
+    // System B hidden rule === "default": unaligned Float refuses with PARAM_FLOAT_UNSUPPORTED even with partial active overlap,
+    // and records in refused (not hiddenRefused) under read-back.
+    for (const overlapOffset of [30, 17] as const) {
+      // offset 17 bit 1 spans bytes 17..19, partially overlapping active P-2 at offset 18.
+      const hiddenFloatCfg = parseAppConfig(makeXml({
+        minEts: "5.0", allActive: true, extraType: "float",
+        extraXml: `<Parameter Id="${APP_ID}_P-HF1" Name="hf1" ParameterType="${APP_ID}_PT-EXTRA" Text="hf1" Value="42"><Memory CodeSegment="${SEG}" Offset="${overlapOffset}" BitOffset="1"/></Parameter>`,
+        extraRefXml: `<ParameterRef Id="${APP_ID}_P-HF1_R-1" RefId="${APP_ID}_P-HF1"/>`,
+      }));
+      expect(() => buildRelativeSegmentTarget(hiddenFloatCfg, new Map(), 4, { ownIdleUnionDefaults: true }))
+        .toThrow(expect.objectContaining({ code: "PARAM_FLOAT_UNSUPPORTED" }));
+      const rb = buildRelativeSegmentTarget(hiddenFloatCfg, new Map(), 4, { textRefusals: "skip" })!;
+      expect(rb.refused.has(`${APP_ID}_P-HF1_R-1`)).toBe(true);
+      expect(rb.hiddenRefused.has(`${APP_ID}_P-HF1_R-1`)).toBe(false);
+    }
+
+    // Hidden valid-layout IPAddress (Value="") under both Background (unshown) and MinEtsVersion 5.0 (rule === "default"),
+    // and hidden Float with out-of-range DPT-9 default on System B go to hiddenRefused rather than refused on read-back
+    // so a device that activates that branch keeps its valid value.
+    for (const dip of ["Background", undefined] as const) {
+      const hiddenValidIpCfg = parseAppConfig(makeXml({
+        ...(dip ? { dip } : {}), minEts: "5.0", allActive: true, extraType: "ip",
+        extraXml: `<Parameter Id="${APP_ID}_P-HIP" Name="hip" ParameterType="${APP_ID}_PT-EXTRA" Text="hip" Value=""><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+        extraRefXml: `<ParameterRef Id="${APP_ID}_P-HIP_R-1" RefId="${APP_ID}_P-HIP"/>`,
+      }));
+      const hiddenValidIpRb = buildRelativeSegmentTarget(hiddenValidIpCfg, new Map(), 4, { textRefusals: "skip" })!;
+      expect(hiddenValidIpRb.refused.has(`${APP_ID}_P-HIP_R-1`)).toBe(false);
+      expect(hiddenValidIpRb.hiddenRefused.has(`${APP_ID}_P-HIP_R-1`)).toBe(true);
+    }
+
+    const hiddenOorFloatCfg = parseAppConfig(makeXml({
+      minEts: "5.0", allActive: true, extraType: "float",
+      extraXml: `<Parameter Id="${APP_ID}_P-HOOR" Name="hoor" ParameterType="${APP_ID}_PT-EXTRA" Text="hoor" Value="1000000"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-HOOR_R-1" RefId="${APP_ID}_P-HOOR"/>`,
+    }));
+    const hiddenOorFloatRb = buildRelativeSegmentTarget(hiddenOorFloatCfg, new Map(), 4, { textRefusals: "skip" })!;
+    expect(hiddenOorFloatRb.refused.has(`${APP_ID}_P-HOOR_R-1`)).toBe(false);
+    expect(hiddenOorFloatRb.hiddenRefused.has(`${APP_ID}_P-HOOR_R-1`)).toBe(true);
+
+    // System 7 absolute segment: both active and hidden default unaligned Float/IPAddress refuse on write and skip cleanly on read-back;
+    // hidden unaligned Float under DownloadInvisibleParameters="Background" (template rule) is also cleared from `hidden` on read-back,
+    // and valid-layout hidden Float/IPAddress with unencodable default goes to hiddenRefused (not refused).
+    const absXml = (active: boolean, kind: "float" | "ip", opts: { bit?: number; val?: string; dip?: string } = {}) => {
+      const A7 = "M-0006_A-0048-01-0001";
+      const S7 = `${A7}_AS-4000`;
+      const pt = kind === "float"
+        ? `<ParameterType Id="${A7}_PT-1"><TypeFloat Encoding="DPT 9" minInclusive="0" maxInclusive="100"/></ParameterType>`
+        : `<ParameterType Id="${A7}_PT-1"><TypeIPAddress AddressType="HostAddress"/></ParameterType>`;
+      const val = opts.val ?? (kind === "float" ? "42" : "203.0.113.1");
+      const valAttr = val === undefined ? "" : ` Value="${val}"`;
+      const optEl = opts.dip ? `<Options DownloadInvisibleParameters="${opts.dip}"/>` : "";
+      return `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-0006"><ApplicationPrograms>
+<ApplicationProgram Id="${A7}" ApplicationNumber="72" ApplicationVersion="1" MaskVersion="MV-0705" MinEtsVersion="5.0" DefaultLanguage="en-US" Name="AbsLayout">
+<Static>
+<Code><AbsoluteSegment Id="${S7}" Address="16384" Size="8"><Data>${Buffer.alloc(8).toString("base64")}</Data></AbsoluteSegment></Code>
+<ParameterTypes>${pt}</ParameterTypes>
+<Parameters><Parameter Id="${A7}_P-1" Name="p1" ParameterType="${A7}_PT-1" Text="p1"${valAttr}><Memory CodeSegment="${S7}" Offset="0" BitOffset="${opts.bit ?? 1}"/></Parameter></Parameters>
+<ParameterRefs><ParameterRef Id="${A7}_P-1_R-1" RefId="${A7}_P-1"/></ParameterRefs>
+<ComObjectTable/><ComObjectRefs/><AddressTable MaxEntries="4"/><AssociationTable MaxEntries="4"/><LoadProcedures/>${optEl}
+</Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A7}_PB-1" Name="b" Text="b">${active ? `<ParameterRefRef RefId="${A7}_P-1_R-1"/>` : ""}</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+    };
+    for (const [kind, code] of [["float", "PARAM_FLOAT_UNSUPPORTED"], ["ip", "PARAM_IP_ADDRESS_UNSUPPORTED"]] as const) {
+      for (const active of [true, false]) {
+        const cfg7 = parseAppConfig(absXml(active, kind));
+        expect(() => buildAbsoluteSegmentTargets(cfg7, new Map())).toThrow(expect.objectContaining({ code }));
+        const rb = buildAbsoluteSegmentTargets(cfg7, new Map(), { textRefusals: "skip" });
+        expect(rb).toHaveLength(1);
+        expect(rb[0].refused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(true);
+        expect(rb[0].owned).toEqual(new Array(8).fill(0));
+        expect(rb[0].hidden).toEqual(new Array(8).fill(0));
+        expect(rb[0].bytes.toString("hex")).toBe("0000000000000000");
+      }
+    }
+    const s7BgUnaligned = buildAbsoluteSegmentTargets(parseAppConfig(absXml(false, "float", { bit: 1, dip: "Background" })), new Map(), { textRefusals: "skip" });
+    expect(s7BgUnaligned[0].refused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(true);
+    expect(s7BgUnaligned[0].hidden).toEqual(new Array(8).fill(0));
+    const s7HiddenValidIp = buildAbsoluteSegmentTargets(parseAppConfig(absXml(false, "ip", { bit: 0, val: "" })), new Map(), { textRefusals: "skip" });
+    expect(s7HiddenValidIp[0].refused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(false);
+    expect(s7HiddenValidIp[0].hiddenRefused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(true);
+    const s7HiddenOorFloat = buildAbsoluteSegmentTargets(parseAppConfig(absXml(false, "float", { bit: 0, val: "1000000" })), new Map(), { textRefusals: "skip" });
+    expect(s7HiddenOorFloat[0].refused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(false);
+    expect(s7HiddenOorFloat[0].hiddenRefused.has("M-0006_A-0048-01-0001_P-1_R-1")).toBe(true);
+  });
+
+  test("refuses <Memory> parameters lacking CodeSegment in relativeSegmentTarget instead of assuming LSM 4", () => {
+    const plainNoSeg = parseAppConfig(makeXml({
+      dip: "None", minEts: "5.0", allActive: true,
+      extraXml: `<Parameter Id="${APP_ID}_P-NOSEG" Name="ns" ParameterType="${APP_ID}_PT-8" Text="ns" Value="7"><Memory Offset="30" BitOffset="0"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-NOSEG_R-1" RefId="${APP_ID}_P-NOSEG"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_P-NOSEG_R-1"/>`,
+    }));
+    expect(() => buildRelativeSegmentTarget(plainNoSeg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_CODE_SEGMENT_MISSING" }));
+    expect(() => buildRelativeSegmentTarget(plainNoSeg, new Map(), 4, { textRefusals: "skip" }))
+      .toThrow(expect.objectContaining({ code: "PARAM_CODE_SEGMENT_MISSING" }));
+
+    // Unreferenced <Memory> parameter lacking CodeSegment also refuses rather than being silently omitted from constantsAlone.
+    const unrefNoSeg = parseAppConfig(makeXml({
+      dip: "None", minEts: "5.0", allActive: true,
+      extraXml: `<Parameter Id="${APP_ID}_P-UNREF-NOSEG" Name="uns" ParameterType="${APP_ID}_PT-8" Text="uns" Value="7"><Memory Offset="30" BitOffset="0"/></Parameter>`,
+    }));
+    expect(() => buildRelativeSegmentTarget(unrefNoSeg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_CODE_SEGMENT_MISSING" }));
+
+    const unionNoSeg = parseAppConfig(makeXml({
+      dip: "None", minEts: "5.0", allActive: true,
+      extraXml: `<Union SizeInBit="8"><Memory Offset="30" BitOffset="0"/><Parameter Id="${APP_ID}_UP-NOSEG" Name="uns" ParameterType="${APP_ID}_PT-8" Text="uns" Value="7" Offset="0" BitOffset="0"/></Union>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_UP-NOSEG_R-1" RefId="${APP_ID}_UP-NOSEG"/>`,
+      extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_UP-NOSEG_R-1"/>`,
+    }));
+    expect(() => buildRelativeSegmentTarget(unionNoSeg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_CODE_SEGMENT_MISSING" }));
+
+    // Reached module-instance parameter lacking CodeSegment refuses; an unreached imported instance does not block builds.
+    const modDef = `<ModuleDefs><ModuleDef Id="${APP_ID}_MD-1" Name="M1"><Arguments><Argument Id="${APP_ID}_MD-1_A-1" Name="Off"/></Arguments><Static><Parameters><Parameter Id="${APP_ID}_MD-1_P-1" Name="mp" ParameterType="${APP_ID}_PT-8" Text="mp" Value="3"><Memory Offset="0" BitOffset="0" BaseOffset="${APP_ID}_MD-1_A-1"/></Parameter></Parameters><ParameterRefs><ParameterRef Id="${APP_ID}_MD-1_P-1_R-1" RefId="${APP_ID}_MD-1_P-1"/></ParameterRefs></Static><Dynamic><ChannelIndependentBlock><ParameterBlock Id="${APP_ID}_MD-1_PB-1" Name="mb" Text="mb"><ParameterRefRef RefId="${APP_ID}_MD-1_P-1_R-1"/></ParameterBlock></ChannelIndependentBlock></Dynamic></ModuleDef></ModuleDefs>`;
+    const modNoSegXml = makeXml({ dip: "None", minEts: "5.0", allActive: true })
+      .replace("</Dynamic>", `<Module Id="${APP_ID}_MD-1_M-1" RefId="${APP_ID}_MD-1"><NumericArg RefId="${APP_ID}_MD-1_A-1" Value="30"/></Module></Dynamic>`)
+      .replace("</Static>", `</Static>${modDef}`);
+    const modNoSeg = parseAppConfig(modNoSegXml);
+    expect(() => buildRelativeSegmentTarget(modNoSeg, new Map(), 4, { ownIdleUnionDefaults: true }))
+      .toThrow(expect.objectContaining({ code: "PARAM_CODE_SEGMENT_MISSING" }));
+
+    const unreachedModXml = makeXml({ dip: "None", minEts: "5.0", allActive: true })
+      .replace("</Dynamic>", `<choose ParamRefId="${APP_ID}_P-2_R-2"><when test="=99"><Module Id="${APP_ID}_MD-1_M-1" RefId="${APP_ID}_MD-1"><NumericArg RefId="${APP_ID}_MD-1_A-1" Value="30"/></Module></when></choose></Dynamic>`)
+      .replace("</Static>", `</Static>${modDef}`);
+    const unreachedMod = parseAppConfig(unreachedModXml);
+    const unreachedInstances = [{ id: "MD-1_M-1_MI-1", refId: "MD-1_M-1", args: [{ refId: "MD-1_A-1", value: "30" }] }];
+    expect(() => buildRelativeSegmentTarget(unreachedMod, new Map(), 4, { moduleInstances: unreachedInstances, ownIdleUnionDefaults: true })).not.toThrow();
+    expect(() => buildRelativeSegmentTarget(unreachedMod, new Map(), 4, { moduleInstances: unreachedInstances, textRefusals: "skip" })).not.toThrow();
+    const unreachedModel = toAppModel(unreachedMod, { includeUnions: true, instances: unreachedInstances });
+    const fakeImg = Buffer.alloc(SIZE);
+    fakeImg[30] = 0x6d;
+    expect(decodeParameterImage(unreachedModel, 4, fakeImg, { requireCodeSegment: true }).has(`${APP_ID}_MD-1_M-1_MI-1_P-1_R-1`)).toBe(false);
   });
 });

@@ -421,8 +421,10 @@ sub-byte device on hardware. A value that does not fit its declared type is refu
 `TypeFloat` to 16 bits silently encodes an IEEE-754 single as a 2-byte DPT-9 half float,
 which is how a pair of latitude/longitude parameters ended up wrong on an OpenKNX device
 while every read-back check still passed. The float width is derived from `Encoding`
-("IEEE-754 Single" gives 32 bits, "DPT 9" gives 16), and the codec refuses any other width
-rather than writing a wrong-sized value.
+("IEEE-754 Single" gives 32 bits, "DPT 9" gives 16, "IEEE-754 Double" gives 64, and any other
+encoding yields an unknown width), and floats must start on a byte boundary (`BitOffset="0"`). Any
+width other than 16 or 32 bits or a non-zero bit offset is refused (`PARAM_FLOAT_UNSUPPORTED`)
+rather than writing wrong-sized or misaligned bytes, and is skipped on read-back.
 
 A DPT-9 value is encoded as ETS writes it: the smallest exponent whose mantissa fits, the
 mantissa rounded once, at that exponent, from the exact decimal value. 1000 Lux is `36 1A`
@@ -551,8 +553,10 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
     (`PARAM_BYTE_ORDER_UNSUPPORTED`). Non-integer or negative values are refused
     (`PARAM_VALUE_OUT_OF_RANGE`). On read-back, refused packed-time parameters are excluded from
     device comparison rather than failing the read or marking the field in sync.
-- **`TypeIPAddress` carries no `SizeInBit`.** It is a 4-byte host address written as
-  big-endian octets, so the width is pinned to 32 rather than read from the XML.
+- **`TypeIPAddress` carries no `SizeInBit`.** IPv4 (default or `Version="IPv4"`) is a 4-byte host
+  address written as big-endian octets from bit 0 (32 bits), while `Version="IPv6"` (128 bits) or an
+  explicit non-32-bit `SizeInBit` or non-zero bit offset is refused (`PARAM_IP_ADDRESS_UNSUPPORTED`)
+  and skipped on read-back.
 - **Signedness must be tested exactly.** KNX writes `TypeNumber@Type` as `signedInt` or
   `unsignedInt`, and a naive `includes("signed")` also matches `unsignedInt`, which
   mis-decodes every unsigned value from 128 upwards as negative on read-back.
@@ -585,7 +589,11 @@ included, leaving undeclared gaps even inside `<Union>` out of the image) under
 `DownloadInvisibleParameters`/`MinEtsVersion` combinations with unowned declared parameters (as well
 as `<Mask>` without `<Data>` and unproven dataless background cases such as `Fill != 0` with unowned
 declared parameters, module parameters, >6-byte integers, or unknown-width/unaligned parameters) are
-refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`, [load-procedures.md](load-procedures.md)).
+refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`, [load-procedures.md](load-procedures.md)). Both the codec
+(`encode()`/`decode()`) and `datalessImageCoverage()` enforce these layout rules through one shared
+validator (`checkParamLayout`). Surgical relative-segment image builds (`buildRelativeSegmentTarget`)
+also refuse any non-module or reached/active module `<Memory>` parameter lacking a `CodeSegment`
+(`PARAM_CODE_SEGMENT_MISSING`) rather than assuming LSM 4.
 
 ## Module and channel placement
 

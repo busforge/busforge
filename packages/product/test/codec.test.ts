@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { buildParameterImage, decodeParameterImage } from "../src/image.ts";
+import { buildParameterImage, checkParamLayout, decodeParameterImage, imageValueForm, MAX_INT_BYTES, PROVEN_PACKED_TIME_BITS } from "../src/image.ts";
 import type { AppModel, ParamType, Param, ParamRef, ParamBase } from "../src/application.ts";
 
 // Exhaustive codec coverage for the image path: every integer width and sign, the
@@ -80,6 +80,14 @@ describe("float encodings", () => {
   test("DPT14 (4-byte IEEE-754) places and round-trips", () => {
     expect(buildHex(m, { "R-P14": "1.5" }).slice(4, 12)).toBe("3fc00000");
     expect(Number(roundtrip(m, { "R-P14": "-273.15" })["R-P14"])).toBeCloseTo(-273.15, 2);
+  });
+  test("refuses non-zero bit offset and unsupported widths for Float on build, and skips them on decode/imageValueForm", () => {
+    for (const [sizeInBit, bit] of [[16, 1], [16, 4], [32, 1], [32, 4], [64, 0], [24, 0], [8, 0], [0, 0], [Number.NaN, 0]] as const) {
+      const bad = mk({ Tf: { base: "Float", sizeInBit } }, { Pf: { type: "Tf", offset: 0, bit } }, [{ id: "S", lsm: 4, size: 16, data: Buffer.alloc(16) }]);
+      expect(() => buildHex(bad, { "R-Pf": "21" })).toThrow(expect.objectContaining({ code: "PARAM_FLOAT_UNSUPPORTED" }));
+      expect(decodeParameterImage(bad, 4, Buffer.alloc(16, 0x14)).has("R-Pf")).toBe(false);
+      expect(imageValueForm(bad, "R-Pf", "21")).toBeUndefined();
+    }
   });
 });
 
@@ -282,6 +290,16 @@ describe("IPAddress codec (4-byte host address)", () => {
     for (const bad of ["256.0.0.1", "1.2.3", "1.2.3.4.5", "a.b.c.d", ""]) {
       expect(buildHex(m, { "R-P": bad })).toBe("0000000000000000");
     }
+  });
+  test("refuses non-zero bit offset and unsupported widths for IPAddress on build, and skips them on decode/imageValueForm", () => {
+    for (const [sizeInBit, bit] of [[32, 1], [32, 4], [16, 0], [64, 0], [128, 0], [0, 0], [Number.NaN, 0]] as const) {
+      const bad = mk({ Tip: { base: "IPAddress", sizeInBit } }, { P: { type: "Tip", offset: 0, bit } }, [{ id: "S", lsm: 4, size: 16, data: Buffer.alloc(16) }]);
+      expect(() => buildHex(bad, { "R-P": "203.0.113.1" })).toThrow(expect.objectContaining({ code: "PARAM_IP_ADDRESS_UNSUPPORTED" }));
+      expect(decodeParameterImage(bad, 4, Buffer.alloc(16, 0x0a)).has("R-P")).toBe(false);
+      expect(imageValueForm(bad, "R-P", "203.0.113.1")).toBeUndefined();
+    }
+    const le = mk({ Tip: { base: "IPAddress", sizeInBit: 32, littleEndian: true } }, { P: { type: "Tip", offset: 0 } }, [{ id: "S", lsm: 4, size: 8, data: Buffer.alloc(8) }]);
+    expect(decodeParameterImage(le, 4, Buffer.from([192, 0, 2, 1, 0, 0, 0, 0])).has("R-P")).toBe(false);
   });
 });
 
@@ -559,5 +577,40 @@ describe("TypeRawData codec (4-byte BE length prefix + decoded payload)", () => 
     );
     expect(() => buildParameterImage(s7, 4, new Map())).toThrow(expect.objectContaining({ code: "PARAM_RAW_DATA_UNSUPPORTED" }));
     expect(decodeParameterImage(s7, 4, img).has("R-Pr")).toBe(false);
+  });
+});
+
+describe("shared parameter layout guard (checkParamLayout)", () => {
+  test("accepts proven byte-oriented and integer layouts and returns exact spans", () => {
+    expect(checkParamLayout("Float", 16, 0)).toEqual({ ok: true, firstByte: 0, span: 2 });
+    expect(checkParamLayout("Float", 32, 0)).toEqual({ ok: true, firstByte: 0, span: 4 });
+    expect(checkParamLayout("IPAddress", 32, 0)).toEqual({ ok: true, firstByte: 0, span: 4 });
+    expect(checkParamLayout("Color", 24, 0)).toEqual({ ok: true, firstByte: 0, span: 3 });
+    expect(checkParamLayout("Text", 64, 0)).toEqual({ ok: true, firstByte: 0, span: 8 });
+    expect(checkParamLayout("BinaryValue", 168, 0)).toEqual({ ok: true, firstByte: 0, span: 21 });
+    for (const [unit, bits] of Object.entries(PROVEN_PACKED_TIME_BITS)) {
+      expect(checkParamLayout("Time", bits, 0, unit)).toEqual({ ok: true, firstByte: 0, span: bits / 8 });
+    }
+    expect(checkParamLayout("Number", 14, 2)).toEqual({ ok: true, firstByte: 0, span: 2 });
+    expect(checkParamLayout("Value", 8, 8)).toEqual({ ok: true, firstByte: 1, span: 2 });
+    expect(checkParamLayout("Number", MAX_INT_BYTES * 8, 0)).toEqual({ ok: true, firstByte: 0, span: MAX_INT_BYTES });
+  });
+
+  test("rejects unaligned byte-oriented layouts, unproven widths/packed units, and >6-byte integers", () => {
+    expect(checkParamLayout("Float", 16, 1)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("Float", 64, 0)).toMatchObject({ ok: false, kind: "float-width" });
+    expect(checkParamLayout("IPAddress", 32, 1)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("IPAddress", 128, 0)).toMatchObject({ ok: false, kind: "ip-width" });
+    expect(checkParamLayout("Text", 12, 0)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("Color", 24, 1)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("Color", 16, 0)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("Time", 16, 0, "PackedDaysHoursMinutesAndSeconds")).toMatchObject({ ok: false, kind: "packed-time" });
+    expect(checkParamLayout("Time", 24, 1, "PackedDaysHoursMinutesAndSeconds")).toMatchObject({ ok: false, kind: "packed-time" });
+    expect(checkParamLayout("Time", 16, 0, "PackedUnknown")).toMatchObject({ ok: false, kind: "packed-time" });
+    expect(checkParamLayout("Number", (MAX_INT_BYTES + 1) * 8, 0)).toMatchObject({ ok: false, kind: "int-too-wide" });
+    expect(checkParamLayout("Number", MAX_INT_BYTES * 8, 1)).toMatchObject({ ok: false, kind: "int-too-wide" });
+    expect(checkParamLayout("Number", 8, -1)).toMatchObject({ ok: false, kind: "unaligned" });
+    expect(checkParamLayout("Other", 8, 0)).toMatchObject({ ok: false, kind: "unknown-width" });
+    expect(checkParamLayout("RawData", 0, 0)).toMatchObject({ ok: false, kind: "unknown-width" });
   });
 });

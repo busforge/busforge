@@ -6,13 +6,13 @@ import { resolveModuleInstances } from "./modules.ts";
 import { assertComObjectTableStable } from "./comobjtable.ts";
 import { buildComObjectTable, comObjectTableRefusal, refuseObjectZeroOverride, programIdStamp, withLinkedCommFlags, linkedBitObjects, refuseAppCommOffLinks, downloadPluginRefusal, withInstanceOverrides, refuseUnwritableOverrides, decodeComObjectTable, decodeComObjectTableMv0705, comObjFlagsDiffering, refuseUnknownDeviceFlags, changedEntryBits, type ComObjInstanceOverride, type ObservedComObjFlags, type OverridableBit } from "./comobjbuild.ts";
 import { buildDeviceConfig, refuseUnreachedInstances, type DeviceCapabilities, type CfgComObjImage, type DeviceConfigBuild } from "./config.ts";
-import { byteWidth, MAX_INT_BYTES, validRawMaxSize, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
+import { byteWidth, checkParamLayout, MAX_INT_BYTES, validRawMaxSize, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
 import { buildGroupTables, buildGroupTablesMv0705, decodeGroupTables, decodeGroupTablesMv0705, type ComObjectLink } from "./grouptables.ts";
 import { assessParCoverage, malformedStepRefusal, fullDownloadParCoverage, systemBMasterResets, declaredPropChecks, relParamFillByte, relParamFullMode, declaredMcbWrites, unrunGrpSteps, lsmIdx, stepAddress, type ParCoverage, type LoadProcedures, type McbWrite } from "./loadproc.ts";
 import { planAbsoluteParFlash, buildAbsoluteParFlash, absoluteStructuralBuild, planRelativeParFlash, planRelativeStructuralFlash, planRelativePartialFullDownload, changedOwned, differentialMask, declaredMcbRegions, type McbRegion, planAbsoluteStructuralFlash, absoluteStructuralImages, differingBytes, planAbsoluteFullDownload, absoluteFullStepRefusal, fullDownloadSegmentRefusal, absoluteFullForm, withClosing, withConfirmedRestart, planSystem7GaFlash, planSystem7TableBrackets, fullDownloadImageDigest, procedureSizeRefusal, relativeFullDownloadRefusal, type AbsFullSegment } from "./deviceflash.ts";
 import { maskInfo, isMemoryMappedLsm, verifyModeDeclared, type MemoryModel, type SystemFamily } from "./masks.ts";
 import { type AppConfig, type ModuleInstance } from "./appconfig.ts";
-import type { AppModel } from "./application.ts";
+import type { AppModel, ParamBase } from "./application.ts";
 import { ProductError } from "./errors.ts";
 import { buildSecurityObject, readSecurityObject, type OtherDevice } from "./securityobject.ts";
 import { bcu1Segment, bcu1ApplicationRefusal, decodeEmptyBcu1Tables, system1LoadRefusal, planSystem1Download, system1PreconditionRefusal, BCU1_EEPROM, BCU1_RUN_ERROR, SYSTEM1_GROUP_TABLES_REFUSAL, KNXIP_PID, type KnxIpDevice, type System1Download } from "./system1.ts";
@@ -316,12 +316,6 @@ const closesAtOnce = (app: AppConfig): boolean => !SETTLE_BEFORE_RESTART.has(app
 // DownloadInvisibleParameters/MinEtsVersion combinations with unowned declared parameters, or a
 // non-zero Fill on a filled allocation with unowned declared parameter bytes are refused: no capture
 // shows them.
-const PROVEN_PACKED_TIME_BITS: Record<string, number> = {
-  PackedDaysHoursMinutesAndSeconds: 24,
-  PackedMinutesSecondsAndMilliseconds: 24,
-  PackedSecondsAndMilliseconds: 16,
-};
-
 export function fullDownloadImageCoverage(
   app: AppConfig,
   owned: ReadonlyArray<number>,
@@ -411,39 +405,32 @@ function datalessImageCoverage(
       continue;
     }
     const isPackedTime = t?.kind === "TypeTime" && !!t.unit?.startsWith("Packed");
-    const bits = t?.kind === "TypeColor"
-      ? colorBits(app, p.typeId)
-      : t && t.base !== "Other" && Number.isInteger(t.sizeInBit) && t.sizeInBit > 0
-        ? t.sizeInBit
-        : undefined;
-    if (bits === undefined) {
-      recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t?.kind ?? "missing type"}); refusing to guess its image coverage`);
-      continue;
-    }
-    if (isPackedTime) {
-      if (bitOffset !== 0 || PROVEN_PACKED_TIME_BITS[t!.unit!] !== bits) {
+    const layoutBase: ParamBase = !t
+      ? "Other"
+      : t.kind === "TypeTime"
+        ? (isPackedTime ? "Time" : "Number")
+        : t.kind === "TypeColor"
+          ? (colorBits(app, p.typeId) !== undefined ? "Color" : "Other")
+          : t.base;
+    const bits = t?.kind === "TypeColor" ? (colorBits(app, p.typeId) ?? 0) : (t?.sizeInBit ?? 0);
+    const layout = checkParamLayout(layoutBase, bits, bitOffset, isPackedTime ? t!.unit : undefined);
+    if (!layout.ok) {
+      if (layout.kind === "unknown-width") {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t?.kind ?? "missing type"}); refusing to guess its image coverage`);
+      } else if (layout.kind === "packed-time") {
         recordRefusal(`segment ${seg.id} has no <Data> and declares packed TypeTime parameter ${p.id} (${t!.unit}, ${bits} bits at bit offset ${bitOffset}); no ETS capture shows this packed time layout, refusing to guess its image coverage`);
-        continue;
+      } else if (layout.kind === "float-width") {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares float parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
+      } else if (layout.kind === "ip-width") {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares IP address parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
+      } else if (layout.kind === "unaligned") {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares byte-oriented parameter ${p.id} (${t!.kind}) with ${bits} bits at bit offset ${bitOffset}; no ETS capture shows unaligned byte-oriented parameters, refusing to guess its image coverage`);
+      } else {
+        recordRefusal(`segment ${seg.id} has no <Data> and declares integer parameter ${p.id} spanning ${byteWidth(bits, bitOffset)} bytes (> ${MAX_INT_BYTES}); relativeSegmentTarget skips >6-byte integers and no ETS capture shows their dataless background coverage, refusing to guess`);
       }
-    } else if (t!.base === "Float" && bits !== 16 && bits !== 32) {
-      recordRefusal(`segment ${seg.id} has no <Data> and declares float parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
-      continue;
-    } else if (t!.base === "IPAddress" && bits !== 32) {
-      recordRefusal(`segment ${seg.id} has no <Data> and declares IP address parameter ${p.id} with unsupported width ${bits} bits; refusing to guess its image coverage`);
       continue;
     }
-    const byteOriented = t!.kind === "TypeColor" || t!.base === "Text" || t!.base === "IPAddress" || t!.base === "Float" || t!.base === "BinaryValue" || isPackedTime;
-    if (byteOriented && (bitOffset !== 0 || bits % 8 !== 0)) {
-      recordRefusal(`segment ${seg.id} has no <Data> and declares byte-oriented parameter ${p.id} (${t!.kind}) with ${bits} bits at bit offset ${bitOffset}; no ETS capture shows unaligned byte-oriented parameters, refusing to guess its image coverage`);
-      continue;
-    }
-    const isIntCoded = t!.base === "Number" || t!.base === "Value" || (t!.kind === "TypeTime" && !isPackedTime);
-    const first = Math.floor(bitOffset / 8);
-    const span = byteWidth(bits, bitOffset);
-    if (isIntCoded && span > MAX_INT_BYTES) {
-      recordRefusal(`segment ${seg.id} has no <Data> and declares integer parameter ${p.id} spanning ${span} bytes (> ${MAX_INT_BYTES}); relativeSegmentTarget skips >6-byte integers and no ETS capture shows their dataless background coverage, refusing to guess`);
-      continue;
-    }
+    const { firstByte: first, span } = layout;
     if (p.offset + span > out.length) {
       recordRefusal(`segment ${seg.id} has no <Data> and declares parameter ${p.id} reaching offset ${p.offset + span} past ${out.length} bytes; refusing to guess its image coverage`);
       continue;
@@ -1793,12 +1780,12 @@ export class SystemBProfile extends DeviceProfile {
       const paramBase = new Map(ctx.baseParams ?? ctx.liveParams);
       let deviceConfig: Map<string, string> | undefined;
       if (target && img) {
-        const deviceVals = decodeParameterImage(model, LSM, img);
-        dropUnownedText(model, deviceVals, (p) => (!p.codeSegment || model.segments.find((s) => s.id === p.codeSegment)?.lsm === LSM ? target.owned : undefined));
+        const deviceVals = decodeParameterImage(model, LSM, img, { requireCodeSegment: true });
+        dropUnownedText(model, deviceVals, (p) => (p.codeSegment && model.segments.find((s) => s.id === p.codeSegment)?.lsm === LSM ? target.owned : undefined));
         for (const refId of target.refused) deviceVals.delete(refId);
         const device = deviceRelevantRefs(deviceVals, ctx.liveParams, ctx.configFor);
         for (const refId of target.hiddenRefused) if (!device?.deviceActive.has(refId)) deviceVals.delete(refId);
-        foldDeviceValues(paramBase, deviceVals, decodeParameterImage(model, LSM, target.bytes), ctx.liveParams, model, device, target.defaulted);
+        foldDeviceValues(paramBase, deviceVals, decodeParameterImage(model, LSM, target.bytes, { requireCodeSegment: true }), ctx.liveParams, model, device, target.defaulted);
         deviceConfig = device?.deviceConfig;
       }
       const links = gt ? decodeGroupTables(gt.addr, gt.assoc, gt.long) : [];

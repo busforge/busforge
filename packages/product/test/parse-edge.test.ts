@@ -65,6 +65,13 @@ describe("TypeFloat width comes from Encoding, not a SizeInBit", () => {
   test('a "DPT 9" TypeFloat stays 16 bits', () => {
     expect(app("DPT 9").types.get("TF")!.sizeInBit).toBe(16);
   });
+
+  test('an "IEEE-754 Double" TypeFloat is 64 bits, and unknown or suffix-spoofed encodings yield 0 (refused by codec)', () => {
+    expect(app("IEEE-754 Double").types.get("TF")!.sizeInBit).toBe(64);
+    for (const enc of ["DPT 90", "IEEE-754 Single (LE)", "Unknown", ""]) {
+      expect(app(enc).types.get("TF")!.sizeInBit).toBe(0);
+    }
+  });
 });
 
 describe("segment Data as an attribute (older-catalogue form)", () => {
