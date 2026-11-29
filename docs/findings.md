@@ -256,6 +256,18 @@ then writes a segment that declares `<Data>` whole, bytes equal to the fill incl
 without `<Data>` only up to its last parameter's byte (bussard's synthetic products, ETS 6 into a
 device simulator).
 
+On a filled (`Mode="1"`) dataless `RelativeSegment` (no `<Data>`), ETS's in-image set (its
+`RelMemory(4)` dump, and its `LoadedImage` mask over the regions the export records, which controls
+which fill gaps shorter than 31 bytes are bridged into one `A_Memory_Write`) follows
+`DownloadInvisibleParameters` and `MinEtsVersion`: under `"None"` or unset with `MinEtsVersion` 5 or
+later, only owned bytes are in-image (inactive union members and unused union bytes stay outside);
+under `"Background"` or unset with `MinEtsVersion` below 5, every byte covered by any declared
+`<Parameter>` targeting the segment (union members included) is in-image, while bytes with no
+declared `<Parameter>` stay outside the image even inside an active `<Union SizeInBit="...">` (for
+example, `M-02D9_A-6000-11-8F67` bridges an 11-byte zero gap across inactive union members into one
+write, while `M-035D_A-2002-10-DC1B` leaves a byte no `<Parameter>` declares inside an active 64-bit
+`<Union>` out of both `RelMemory(4)` and the wire writes).
+
 ### Parameter download (`par`): the extra step
 
 The `par` procedure also stamps the application id, so `LoadCompleted` validates the segment:

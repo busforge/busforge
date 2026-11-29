@@ -1,12 +1,12 @@
 import { KnxDevice, KnxError, OBJECT_TYPE_KNXNETIP, type LoadPlan, type SecurityObjectTables, SENDER_ENTRY, planSystemBGaFlash, planSystemBFullDownload, appId, runLoadPlan, withVerifyMode, withVerifyModeEchoed, iaToNum, compareDeclaredProp, readGroupTables, readGroupTablesMv0705, assocFormOf, ASSOC_TABLE_DESCRIPTION, type AssocForm, loadedTableAddr, readMcbTable, mcbProves, mcbProvenRegions, MCB_ELEMENT_BYTES, type McbEntry, GroupTableUnreadable, OBJ, PID, lsmState, STATE } from "@busforge/knx";
 import { toAppModel, unmappedParamRefs } from "./application.ts";
-import { buildRelativeSegmentTarget, fullDownloadParamImage, type RelativeSegmentTarget, mergeRelativeTarget, differingFF, leaveUnreadUnchanged, verifyMaskedBytes, confirmedMatch, type ConfirmedOnlyRange, buildAbsoluteSegmentTargets, wholeBytes, refuseColorWrites, refuseCalculationWrites, differingConstants, type ConstantDifference } from "./deviceimage.ts";
+import { buildRelativeSegmentTarget, colorBits, declaredHiddenOptions, fullDownloadParamImage, minEtsMajor, type RelativeSegmentTarget, mergeRelativeTarget, differingFF, leaveUnreadUnchanged, verifyMaskedBytes, confirmedMatch, type ConfirmedOnlyRange, buildAbsoluteSegmentTargets, wholeBytes, refuseColorWrites, refuseCalculationWrites, differingConstants, type ConstantDifference } from "./deviceimage.ts";
 import { refuseRawDataWrites } from "./rawdata.ts";
 import { resolveModuleInstances } from "./modules.ts";
 import { assertComObjectTableStable } from "./comobjtable.ts";
 import { buildComObjectTable, comObjectTableRefusal, refuseObjectZeroOverride, programIdStamp, withLinkedCommFlags, linkedBitObjects, refuseAppCommOffLinks, downloadPluginRefusal, withInstanceOverrides, refuseUnwritableOverrides, decodeComObjectTable, decodeComObjectTableMv0705, comObjFlagsDiffering, refuseUnknownDeviceFlags, changedEntryBits, type ComObjInstanceOverride, type ObservedComObjFlags, type OverridableBit } from "./comobjbuild.ts";
 import { buildDeviceConfig, refuseUnreachedInstances, type DeviceCapabilities, type CfgComObjImage, type DeviceConfigBuild } from "./config.ts";
-import { decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
+import { byteWidth, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
 import { buildGroupTables, buildGroupTablesMv0705, decodeGroupTables, decodeGroupTablesMv0705, type ComObjectLink } from "./grouptables.ts";
 import { assessParCoverage, malformedStepRefusal, fullDownloadParCoverage, systemBMasterResets, declaredPropChecks, relParamFillByte, relParamFullMode, declaredMcbWrites, unrunGrpSteps, lsmIdx, stepAddress, type ParCoverage, type LoadProcedures, type McbWrite } from "./loadproc.ts";
 import { planAbsoluteParFlash, buildAbsoluteParFlash, absoluteStructuralBuild, planRelativeParFlash, planRelativeStructuralFlash, planRelativePartialFullDownload, changedOwned, differentialMask, declaredMcbRegions, type McbRegion, planAbsoluteStructuralFlash, absoluteStructuralImages, differingBytes, planAbsoluteFullDownload, absoluteFullStepRefusal, fullDownloadSegmentRefusal, absoluteFullForm, withClosing, withConfirmedRestart, planSystem7GaFlash, planSystem7TableBrackets, fullDownloadImageDigest, procedureSizeRefusal, relativeFullDownloadRefusal, type AbsFullSegment } from "./deviceflash.ts";
@@ -298,16 +298,36 @@ const structuralFirmwareOff = (app: AppConfig): boolean => !closesAtOnce(app) ||
 const SETTLE_BEFORE_RESTART = new Set<number>([0x00fa]);
 const closesAtOnce = (app: AppConfig): boolean => !SETTLE_BEFORE_RESTART.has(appManufacturer(app));
 
-// The bytes of the parameter segment ETS's image of a full download holds, per byte non-zero: a segment
-// that declares a <Data> default image is imaged whole, or where it declares a <Mask> the bytes the mask
-// marks and those a parameter owns; a segment without <Data> holds only the bytes a parameter owns.
-// ETS's own log lists exactly these (MIX 2 and the MDT IP Interface/Router: whole with <Data>; the
-// OpenKNX RaumController and the Theben DALI-Gateway: the owned bytes, without <Data>), and its wire of
-// the Jung 400021SE (<Data> and <Mask>) and the GVS AMMA (<Data>) fits no other. A mask of another length
-// than the segment, or marking single bits, and a <Data> shorter than it are refused: no capture shows one.
-export function fullDownloadImageCoverage(app: AppConfig, owned: ReadonlyArray<number>): number[] {
+// The bytes of the parameter segment ETS's image of a full download holds, per byte non-zero:
+//  - a segment that declares a <Data> default image is imaged whole, or where it declares a <Mask>
+//    the bytes the mask marks and those a parameter owns;
+//  - a segment without <Data> holds only the owned bytes under DownloadInvisibleParameters="None" or
+//    when DownloadInvisibleParameters is unset with MinEtsVersion 5 or later (OpenKNX RaumController,
+//    Theben DALI-Gateway, M-0004/M-00A6/M-0288 captures: inactive union members and unused union
+//    bytes stay outside the image), and every byte covered by any declared parameter (union members
+//    included, leaving gaps with no declared parameter outside the image even inside a <Union>) under
+//    DownloadInvisibleParameters="Background" or when unset with MinEtsVersion below 5 (M-0006,
+//    M-0009, M-004E, M-006C, M-019C, M-02D9, M-035D and bussard's Mode-0 syn-relseg-dataless-hidden).
+// A mask of another length than the segment, marking single bits, or on a dataless segment, a <Data>
+// shorter than the segment, and dataless background/unproven coverage with module parameters,
+// unknown-width or misaligned byte-oriented parameters (including TypeRawData and unmodeled types),
+// parameters lacking a CodeSegment, unreferenced parameters covering unowned bytes, unproven
+// DownloadInvisibleParameters/MinEtsVersion combinations with unowned declared parameters, or a
+// non-zero Fill on a filled allocation with unowned declared parameter bytes are refused: no capture
+// shows them.
+export function fullDownloadImageCoverage(
+  app: AppConfig,
+  owned: ReadonlyArray<number>,
+  opts: { fillByte?: number } = {},
+): number[] {
   const seg = app.segments.find((x) => x.lsm === LSM);
-  if (!seg || seg.data.length === 0) return [...owned];
+  if (!seg) return [...owned];
+  if (seg.data.length === 0) {
+    const fillByte = "fillByte" in opts
+      ? opts.fillByte
+      : (relParamFullMode(app.loadProcedures) !== "0" ? relParamFillByte(app.loadProcedures) : undefined);
+    return datalessImageCoverage(app, seg, owned, fillByte);
+  }
   if (seg.data.length !== owned.length) {
     throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} declares ${seg.data.length} bytes of <Data> for ${owned.length}; the ETS captures show <Data> over the whole segment only, refusing to guess which bytes it writes`);
   }
@@ -317,6 +337,83 @@ export function fullDownloadImageCoverage(app: AppConfig, owned: ReadonlyArray<n
     throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} declares a <Mask> of ${mask.length} bytes for ${owned.length}, or one that marks single bits; the ETS captures show whole-byte masks over the whole segment only, refusing to guess which bytes it writes`);
   }
   return owned.map((o, i) => (mask[i] || o ? 0xff : 0));
+}
+
+function datalessImageCoverage(
+  app: AppConfig,
+  seg: AppConfig["segments"][number],
+  owned: ReadonlyArray<number>,
+  fillByte?: number,
+): number[] {
+  if (seg.mask) {
+    throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} declares a <Mask> without <Data>; no ETS capture shows a mask on a dataless segment, refusing to guess which bytes it writes`);
+  }
+  if (seg.size !== owned.length) {
+    throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} is ${seg.size} bytes where ownership has ${owned.length}; refusing to guess its image coverage`);
+  }
+  const option = app.downloadInvisibleParameters;
+  const major = minEtsMajor(app);
+  if (option === "None" || (option === undefined && major !== undefined && major >= 5)) {
+    return [...owned];
+  }
+  const backgroundCovered = option === "Background" || (option === undefined && major !== undefined && major < 5);
+  const referencedParams = new Set<string>();
+  for (const r of app.refs.values()) if (!r.moduleDefId) referencedParams.add(r.paramId);
+
+  const out = [...owned];
+  for (const p of app.params.values()) {
+    if (p.moduleDefId) {
+      if ((p.hasMemory || p.offset !== undefined) && (!p.codeSegment || p.codeSegment === seg.id)) {
+        const mode = backgroundCovered ? "dataless background image coverage" : "dataless image coverage";
+        throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares module parameter ${p.id}; no ETS capture shows ${mode} with module parameters, refusing to guess which bytes ETS writes`);
+      }
+      continue;
+    }
+    if (!p.hasMemory && p.offset === undefined) continue;
+    if (!p.codeSegment) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares memory parameter ${p.id} with no CodeSegment; refusing to guess its image coverage`);
+    }
+    if (p.codeSegment !== seg.id) continue;
+    const bitOffset = p.bitOffset ?? 0;
+    if (p.offset === undefined || !Number.isInteger(p.offset) || p.offset < 0 || !Number.isInteger(bitOffset) || bitOffset < 0) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with invalid memory offset ${String(p.offset)}:${String(p.bitOffset)}; refusing to guess its image coverage`);
+    }
+    const t = app.types.get(p.typeId);
+    const bits = t?.kind === "TypeColor"
+      ? colorBits(app, p.typeId)
+      : t && t.base !== "Other" && t.base !== "RawData" && Number.isInteger(t.sizeInBit) && t.sizeInBit > 0
+        ? t.sizeInBit
+        : undefined;
+    if (bits === undefined) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with unknown width (${t?.kind ?? "missing type"}); refusing to guess its image coverage`);
+    }
+    const byteOriented = t!.kind === "TypeColor" || t!.base === "Text" || t!.base === "IPAddress" || t!.base === "Float" || t!.base === "BinaryValue" || (t!.kind === "TypeTime" && !!t!.unit?.startsWith("Packed"));
+    if (byteOriented && (bitOffset !== 0 || bits % 8 !== 0)) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares byte-oriented parameter ${p.id} (${t!.kind}) with ${bits} bits at bit offset ${bitOffset}; no ETS capture shows unaligned byte-oriented parameters, refusing to guess its image coverage`);
+    }
+    const first = Math.floor(bitOffset / 8);
+    const span = byteWidth(bits, bitOffset);
+    if (p.offset + span > out.length) {
+      throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} reaching offset ${p.offset + span} past ${out.length} bytes; refusing to guess its image coverage`);
+    }
+    if (!referencedParams.has(p.id)) {
+      for (let b = first; b < span; b++) {
+        if (!owned[p.offset + b]) {
+          throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and declares parameter ${p.id} with no ParameterRef; no ETS capture shows whether an unreferenced parameter is in ETS's image, refusing to guess`);
+        }
+      }
+    }
+    for (let b = first; b < span; b++) if (!out[p.offset + b]) out[p.offset + b] = 0xff;
+  }
+  const hasUnownedDeclared = out.some((v, i) => v !== 0 && !owned[i]);
+  if (!backgroundCovered) {
+    if (!hasUnownedDeclared) return [...owned];
+    throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> with ${declaredHiddenOptions(app)}; no ETS capture shows whether unowned declared parameter bytes are in ETS's image, refusing to guess`);
+  }
+  if (fillByte !== undefined && (fillByte & 0xff) !== 0 && hasUnownedDeclared) {
+    throw new ProductError("FULL_DOWNLOAD_SEGMENT_UNKNOWN", `segment ${seg.id} has no <Data> and allocates filled with Fill=0x${(fillByte & 0xff).toString(16).padStart(2, "0")} under background image coverage; no ETS capture shows whether unowned declared parameter bytes hold 0x00 or the fill byte, refusing to guess`);
+  }
+  return out;
 }
 
 // An IP interface's KNXnet/IP settings: the additional individual addresses it serves its tunnelling
@@ -1290,7 +1387,7 @@ export class SystemBProfile extends DeviceProfile {
     // device that does not reboot lost the download; other firmware persists at LoadCompleted and
     // never goes silent (see PERSIST_ON_LOAD_COMPLETED). Default true keeps the safe behavior.
     const requireReboot = !persistsOnLoadCompleted(cfg);
-    const paramsInImage = fullDownloadImageCoverage(cfg, target.owned);
+    const paramsInImage = fullDownloadImageCoverage(cfg, target.owned, { fillByte: filled ? fillByte : undefined });
     const params = filled ? fullDownloadParamImage(cfg, target, fillByte) : target.bytes;
     // The mask's full download unloads the PEI program first (MV-07B0 Load ap1); the application's
     // secure procedure closes with the confirmed restart (IsSecureEnabled), the plain one with A_Restart.

@@ -607,6 +607,17 @@ function absoluteSegmentTargets(
 // ParameterRef/@Access="ReadWrite" stays refused on unproven combinations.
 const isAccessNone = (param?: { access?: string }, ref?: { access?: string }): boolean =>
   param?.access === "None" || ref?.access === "None";
+// Major ETS version parsed from ApplicationProgram/@MinEtsVersion (e.g. "3.0f" -> 3, "5.7.2" -> 5).
+// Malformed strings (such as "0.0" or "3bogus") return undefined rather than matching a leading digit.
+export function minEtsMajor(app: Pick<AppConfig, "minEtsVersion">): number | undefined {
+  const m = /^\s*([1-9]\d*)(?:(?:\.\d+)+[a-z]?)?\s*$/i.exec(app.minEtsVersion ?? "");
+  return m ? Number(m[1]) : undefined;
+}
+export function declaredHiddenOptions(app: Pick<AppConfig, "downloadInvisibleParameters" | "minEtsVersion">): string {
+  const option = app.downloadInvisibleParameters;
+  return `DownloadInvisibleParameters ${option === undefined ? "not declared" : `"${option}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
+}
+
 export type HiddenWrite = "default" | "template" | { refuse: string };
 export function hiddenParameterRule(
   app: AppConfig,
@@ -614,9 +625,8 @@ export function hiddenParameterRule(
 ): HiddenWrite {
   const family = maskInfo(app.mask).family;
   const option = app.downloadInvisibleParameters;
-  const minEts = /^\s*(\d+)/.exec(app.minEtsVersion ?? "")?.[1];
-  const major = minEts === undefined ? undefined : Number(minEts);
-  const declared = `DownloadInvisibleParameters ${option === undefined ? "not declared" : `"${option}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
+  const major = minEtsMajor(app);
+  const declared = declaredHiddenOptions(app);
   const refuse = (what: string): HiddenWrite => ({ refuse: `no ETS download shows whether ETS writes ${what} at its default on ${family} with ${declared}` });
   if (p.moduleInstance) {
     if (family === "system-b") {
@@ -725,10 +735,12 @@ const hiddenRefusal = (refId: string, at: string, reason: string) =>
 export interface RelativeSegmentTarget { lsm: number; size: number; bytes: Buffer; owned: number[]; verify: number[]; markers: number[]; constant: number[]; constants: ConstantPlacement[]; defaulted: Set<string>; refused: Set<string>; hiddenRefused: Set<string> }
 
 // The parameter segment a filled System B full download (LdCtrlRelSegment Mode 1) leaves on the device:
-// on a segment without <Data>, unowned bytes stay at the allocation's `fillByte` (and fillAllocatedRuns
-// leaves them untouched) while owned bytes keep `target.bytes` (partially-owned bytes keeping zero in
-// their unowned bits, as ETS's download of M-00A6_A-0025-30-A50D into a simulated unit shows). Segments
-// that declare <Data> keep `target.bytes` unchanged.
+// on a segment without <Data>, unowned bytes hold the allocation's `fillByte` (left untouched by
+// fillAllocatedRuns under DownloadInvisibleParameters="None" or ETS 5+ unset, and bridged across
+// < 31-byte fill gaps on declared parameter bytes when Fill=0 under "Background" or MinEtsVersion < 5,
+// see fullDownloadImageCoverage) while owned bytes keep `target.bytes` (partially-owned bytes keeping
+// zero in their unowned bits, as ETS's download of M-00A6_A-0025-30-A50D into a simulated unit shows).
+// Segments that declare <Data> keep `target.bytes` unchanged.
 export function fullDownloadParamImage(
   app: AppConfig,
   target: Pick<RelativeSegmentTarget, "lsm" | "bytes" | "owned">,
@@ -873,7 +885,7 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const pendingIdleUnion: PendingWrite[] = [];
   const family = maskInfo(app.mask).family;
   const rawDataAllowed = family === "system-b" && lsm === 4;
-  const declared = `DownloadInvisibleParameters ${app.downloadInvisibleParameters === undefined ? "not declared" : `"${app.downloadInvisibleParameters}"`}, MinEtsVersion ${app.minEtsVersion === undefined ? "not declared" : `"${app.minEtsVersion}"`}`;
+  const declared = declaredHiddenOptions(app);
 
   const writeParam = (
     refId: string,
@@ -1422,7 +1434,7 @@ export function parameterMemoryBytes(app: AppConfig, segId: string, size: number
 // ETS's image of the MDT BE-06001.02 parameter download lists for its RGBColor and HSV parameters. Other
 // spaces have no width shown by a capture. The absolute image build encodes no colour, so a colour is never
 // owned there.
-function colorBits(app: AppConfig, typeId: string): number | undefined {
+export function colorBits(app: AppConfig, typeId: string): number | undefined {
   const t = app.types.get(typeId);
   return t?.kind === "TypeColor" && (t.colorSpace === "RGB" || t.colorSpace === "HSV") ? 24 : undefined;
 }

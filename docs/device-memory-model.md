@@ -576,6 +576,14 @@ byte it covers, those bytes are never changed, so
 the gap costs nothing: "we cannot reconstruct them" stays "we leave them alone" instead of
 becoming "we flash them wrong".
 
+On System B, a dataless `RelativeSegment` (no `<Data>`) starts from the allocation fill (`Fill=0` or
+`Fill=255` in `LdCtrlRelSegment Mode="1"`, via `fullDownloadParamImage`), while ETS's in-image mask
+(`fullDownloadImageCoverage`) covers only owned bytes under `DownloadInvisibleParameters="None"` or
+unset with `MinEtsVersion` 5 or later, and covers every declared `<Parameter>` byte (union members
+included, leaving undeclared gaps even inside `<Union>` out of the image) under
+`DownloadInvisibleParameters="Background"` or unset with `MinEtsVersion` below 5
+([load-procedures.md](load-procedures.md)).
+
 ## Module and channel placement
 
 Module placement is not a separate storage class, it is a per-instance offset modifier on

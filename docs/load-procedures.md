@@ -588,18 +588,38 @@ application.
 
 **The System B full download writes the bytes ETS writes.** ETS's image of the application segment
 holds the whole segment where it declares a `<Data>` default image (the bytes its `<Mask>` marks and
-those a parameter covers, where it declares one), else the bytes a parameter covers. Of that image it
-writes every byte that differs from the allocation's fill and the image's bytes between two such bytes
-with fewer than 31 bytes between them, bytes outside the image counted; a fill run of 31
-bytes or more, the fill before the first and after the last such byte and every byte outside the
-image are left to the allocation (`fullDownloadImageCoverage`, `fullDownloadParamImage`,
-`fillAllocatedRuns`). Shown by ETS's own image
-and wire on the OpenKNX RaumController, the three Theben MIX 2 products, the Theben DALI-Gateway KNX
-plus, the MDT IP Interface/Router and the MEAN WELL power supply (largest gap bridged 30 bytes, smallest
-left out 31), and by its
-wire on the Jung 400021SE and the GVS AMMA; `tools/etsdiff.test.ts` pins Busforge's written bytes to
-ETS's for each. That is the filled allocation (Mode 1); a segment allocated unfilled (Mode 0) is written
-whole ([above](#par-download-step-policy-the-coverage-guard)). The tables are written whole, as ETS writes them.
+those a parameter owns, where it declares one). On a segment without `<Data>`, the image holds:
+
+- only the owned bytes under `DownloadInvisibleParameters="None"` or when
+  `DownloadInvisibleParameters` is unset with `MinEtsVersion` 5 or later (OpenKNX RaumController,
+  Theben DALI-Gateway KNX plus, `M-0004`, `M-00A6`, `M-0288`; inactive union members and unused
+  union bytes stay outside the image);
+- every byte covered by any declared parameter targeting the segment (union members included, while
+  gaps with no declared `<Parameter>` stay outside the image even inside a `<Union>`) under
+  `DownloadInvisibleParameters="Background"` or when `DownloadInvisibleParameters` is unset with
+  `MinEtsVersion` below 5 (`M-0006`, `M-0009`, `M-004E`, `M-006C`, `M-019C`, `M-02D9`, `M-035D` and
+  bussard's Mode 0 `syn-relseg-dataless-hidden`, which shows the hidden parameter written as `00 00`
+  rather than its default or fill; Mode 0 on a dataless segment stays refused by
+  `unfilledAllocationRefusal`). Unproven combinations (a `<Mask>` on a dataless segment,
+  module parameters, unknown-width or unaligned byte-oriented parameters including `TypeRawData` and
+  unmodeled types, parameters lacking a `CodeSegment`, unreferenced parameters covering unowned
+  bytes, an unproven `DownloadInvisibleParameters`/`MinEtsVersion` combination with unowned declared
+  parameters, or a filled allocation with a non-zero `Fill` when unowned declared parameter bytes are
+  present) are refused (`FULL_DOWNLOAD_SEGMENT_UNKNOWN`).
+
+Of that image it writes every byte that differs from the allocation's fill and the image's bytes
+between two such bytes with fewer than 31 bytes between them, bytes outside the image counted; a
+fill run of 31 bytes or more, the fill before the first and after the last such byte and every byte
+outside the image are left to the allocation (`fullDownloadImageCoverage`, `fullDownloadParamImage`,
+`fillAllocatedRuns`). Shown by ETS's own image and wire on the OpenKNX RaumController, the three
+Theben MIX 2 products, the Theben DALI-Gateway KNX plus, the MDT IP Interface/Router and the MEAN
+WELL power supply (largest gap bridged 30 bytes, smallest left out 31), and by its wire on the Jung
+400021SE and the GVS AMMA (`tools/etsdiff.test.ts` pins Busforge's written bytes to ETS's for each),
+and for dataless background coverage by the ETS sweep capture of `M-02D9_A-6000-11-8F67` (bridging
+an 11-byte zero gap across inactive union members, pinned in `tools/ets-sweep.test.ts`). That is the
+filled allocation (Mode 1); a segment allocated unfilled (Mode 0) is written whole
+([above](#par-download-step-policy-the-coverage-guard)). The tables are written whole, as ETS writes
+them.
 
 **The System B parameter flash keeps ETS's record and decides as ETS does.** A download that writes the
 parameters reads the stamps its procedure declares after the last LoadCompleted (`LdCtrlLoadImageProp`,

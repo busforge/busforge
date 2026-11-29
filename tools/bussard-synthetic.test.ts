@@ -126,7 +126,7 @@ corpusDescribe("bussard's synthetic captures: System B parameter segments at def
       expect(alloc.size).toBe(target.size);
       const fill = relParamFillByte(parseLoadProcedures(xml));
       const ours = new Map<number, number>();
-      for (const run of fillAllocatedRuns(fullDownloadParamImage(cfg, target, fill), fullDownloadImageCoverage(cfg, target.owned), fill)) {
+      for (const run of fillAllocatedRuns(fullDownloadParamImage(cfg, target, fill), fullDownloadImageCoverage(cfg, target.owned, { fillByte: fill }), fill)) {
         run.bytes.forEach((b, i) => ours.set(base + run.offset + i, b));
       }
       const ets = [...memoryImage(cap.writes)].filter(([a]) => a >= base && a < base + alloc.size);

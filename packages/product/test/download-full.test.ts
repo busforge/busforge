@@ -2,7 +2,7 @@ import { test, expect, describe, setDefaultTimeout } from "bun:test";
 import { LSM, STATE, crc16Ccitt, crc16CcittFalse, type KnxDevice } from "@busforge/knx";
 import {
   parseAppConfig, parseLoadProcedures, classify, buildDeviceConfig, buildComObjectTable,
-  buildRelativeSegmentTarget, buildGroupTables, fullDownloadParamImage, type ComObjectLink,
+  buildRelativeSegmentTarget, buildGroupTables, fullDownloadImageCoverage, fullDownloadParamImage, type ComObjectLink,
 } from "@busforge/product";
 import { catalogueXml } from "../../../tools/corpus.ts";
 import { corpusDescribe } from "../../../tools/corpus-test.ts";
@@ -670,4 +670,285 @@ describe("System B full download on a dataless RelativeSegment with Fill=255", (
     expect(finalL4[60]).toBe(0x12);
     expect(finalL4[127]).toBe(0xff);
   }, 30_000);
+});
+
+describe("System B full download image coverage on dataless segments", () => {
+  const APP_ID = "M-02D9_A-6000-11-8F67";
+  const SEG = `${APP_ID}_RS-04-00000`;
+  const SIZE = 96;
+
+  // Layout mirroring M-02D9 / M-035D:
+  //   - offset 4..6: active parameter P-1 (24-bit = 0x68001b -> non-fill at 4 and 6)
+  //   - offset 7..17: <Union SizeInBit="88"> (11 bytes)
+  //       * offset 7 bit 7: active UP-1 (value 0 -> owned zero)
+  //       * offset 8: NO declared <Parameter> (gap inside active union, optional via `includeGapParam`)
+  //       * offset 9..17: inactive UP-2..UP-4 (values 0)
+  //   - offset 18: active P-2 (value 1 -> non-fill at 18, 11-byte zero gap from offset 6 < 31)
+  //   - offset 20..22: inactive union UP-5 (TypeColor RGB when `extraType === "color"`, else 24-bit int)
+  //   - offset 60: active P-3 (value 0x05, 41-byte gap from offset 18 >= 31)
+  const makeXml = (opts: {
+    dip?: string;
+    minEts?: string | null;
+    fill?: string;
+    includeGapParam?: boolean;
+    extraType?: "int" | "color" | "hsv" | "rgbw" | "raw" | "none" | "frac" | "other" | "text" | "textOdd" | "float";
+    extraBitOffset?: number;
+    extraOffset?: number;
+    withModule?: boolean;
+    mask?: string;
+    allActive?: boolean;
+    extraXml?: string;
+    extraRefXml?: string;
+    extraBlockRefXml?: string;
+  } = {}) => {
+    const dipAttr = opts.dip !== undefined ? ` DownloadInvisibleParameters="${opts.dip}"` : "";
+    const minEtsAttr = opts.minEts === null ? "" : ` MinEtsVersion="${opts.minEts ?? "5.0"}"`;
+    const extraTypeXml = opts.extraType === "color"
+      ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeColor Space="RGB"/></ParameterType>`
+      : opts.extraType === "hsv"
+        ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeColor Space="HSV"/></ParameterType>`
+        : opts.extraType === "rgbw"
+          ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeColor Space="RGBW" SizeInBit="32"/></ParameterType>`
+          : opts.extraType === "raw"
+            ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeRawData MaxSize="3"/></ParameterType>`
+            : opts.extraType === "none"
+              ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNone/></ParameterType>`
+              : opts.extraType === "frac"
+                ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="8.5" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType>`
+                : opts.extraType === "other"
+                  ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypePicture SizeInBit="8"/></ParameterType>`
+                  : opts.extraType === "text"
+                    ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeText SizeInBit="24"/></ParameterType>`
+                    : opts.extraType === "textOdd"
+                      ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeText SizeInBit="12"/></ParameterType>`
+                      : opts.extraType === "float"
+                        ? `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeFloat Encoding="DPT 9" minInclusive="0" maxInclusive="100"/></ParameterType>`
+                        : `<ParameterType Id="${APP_ID}_PT-EXTRA"><TypeNumber SizeInBit="24" Type="unsignedInt" minInclusive="0" maxInclusive="16777215"/></ParameterType>`;
+    const extraVal = opts.extraType === "color" || opts.extraType === "hsv" || opts.extraType === "rgbw" ? "#000000" : opts.extraType === "raw" ? "" : "0";
+    const moduleDefs = opts.withModule
+      ? `<ModuleDefs><ModuleDef Id="${APP_ID}_MD-1" Name="M1"><Arguments><Argument Id="${APP_ID}_MD-1_A-1" Name="Off"/></Arguments><Static><Parameters><Parameter Id="${APP_ID}_MD-1_P-1" Name="mp" ParameterType="${APP_ID}_PT-8" Text="mp" Value="0"><Memory CodeSegment="${SEG}" Offset="0" BitOffset="0" BaseOffset="${APP_ID}_MD-1_A-1"/></Parameter></Parameters><ParameterRefs><ParameterRef Id="${APP_ID}_MD-1_P-1_R-1" RefId="${APP_ID}_MD-1_P-1"/></ParameterRefs></Static><Dynamic/></ModuleDef></ModuleDefs>`
+      : "";
+    const inactiveParams = opts.allActive ? "" : `
+  <Union SizeInBit="88">
+    <Memory CodeSegment="${SEG}" Offset="7" BitOffset="0"/>
+    <Parameter Id="${APP_ID}_UP-1" Name="u1" ParameterType="${APP_ID}_PT-1" Text="u1" Value="0" Offset="0" BitOffset="7"/>
+    ${opts.includeGapParam ? `<Parameter Id="${APP_ID}_UP-GAP" Name="ugap" ParameterType="${APP_ID}_PT-8" Text="ugap" Value="0" Offset="1" BitOffset="0"/>` : ""}
+    <Parameter Id="${APP_ID}_UP-2" Name="u2" ParameterType="${APP_ID}_PT-24" Text="u2" Value="0" Offset="2" BitOffset="0"/>
+    <Parameter Id="${APP_ID}_UP-3" Name="u3" ParameterType="${APP_ID}_PT-24" Text="u3" Value="0" Offset="5" BitOffset="0"/>
+    <Parameter Id="${APP_ID}_UP-4" Name="u4" ParameterType="${APP_ID}_PT-24" Text="u4" Value="0" Offset="8" BitOffset="0"/>
+  </Union>
+  <Union SizeInBit="24">
+    <Memory CodeSegment="${SEG}" Offset="${opts.extraOffset ?? 20}" BitOffset="0"/>
+    <Parameter Id="${APP_ID}_UP-5" Name="u5" ParameterType="${APP_ID}_PT-EXTRA" Text="u5" Value="${extraVal}" Offset="0" BitOffset="${opts.extraBitOffset ?? 0}"/>
+  </Union>`;
+    const inactiveRefs = opts.allActive ? "" : `
+  <ParameterRef Id="${APP_ID}_UP-1_R-1" RefId="${APP_ID}_UP-1"/>
+  ${opts.includeGapParam ? `<ParameterRef Id="${APP_ID}_UP-GAP_R-1" RefId="${APP_ID}_UP-GAP"/>` : ""}
+  <ParameterRef Id="${APP_ID}_UP-2_R-2" RefId="${APP_ID}_UP-2"/>
+  <ParameterRef Id="${APP_ID}_UP-3_R-3" RefId="${APP_ID}_UP-3"/>
+  <ParameterRef Id="${APP_ID}_UP-4_R-4" RefId="${APP_ID}_UP-4"/>
+  <ParameterRef Id="${APP_ID}_UP-5_R-5" RefId="${APP_ID}_UP-5"/>`;
+    return `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-02D9"><ApplicationPrograms>
+<ApplicationProgram Id="${APP_ID}" ApplicationNumber="24576" ApplicationVersion="17" MaskVersion="MV-07B0"${minEtsAttr} DefaultLanguage="en-US" LoadProcedureStyle="MergedProcedure" Name="DatalessBg">
+<Static>
+<Code><RelativeSegment Id="${SEG}" Name="Params" Size="${SIZE}" LoadStateMachine="4" Offset="0">${opts.mask ? `<Mask>${opts.mask}</Mask>` : ""}</RelativeSegment></Code>
+<ParameterTypes>
+  <ParameterType Id="${APP_ID}_PT-1"><TypeNumber SizeInBit="1" Type="unsignedInt" minInclusive="0" maxInclusive="1"/></ParameterType>
+  <ParameterType Id="${APP_ID}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType>
+  <ParameterType Id="${APP_ID}_PT-24"><TypeNumber SizeInBit="24" Type="unsignedInt" minInclusive="0" maxInclusive="16777215"/></ParameterType>
+  ${extraTypeXml}
+</ParameterTypes>
+<Parameters>
+  <Parameter Id="${APP_ID}_P-1" Name="p1" ParameterType="${APP_ID}_PT-24" Text="p1" Value="6815771"><Memory CodeSegment="${SEG}" Offset="4" BitOffset="0"/></Parameter>
+  <Parameter Id="${APP_ID}_P-2" Name="p2" ParameterType="${APP_ID}_PT-8" Text="p2" Value="1"><Memory CodeSegment="${SEG}" Offset="18" BitOffset="0"/></Parameter>
+  <Parameter Id="${APP_ID}_P-3" Name="p3" ParameterType="${APP_ID}_PT-8" Text="p3" Value="5"><Memory CodeSegment="${SEG}" Offset="60" BitOffset="0"/></Parameter>
+  ${inactiveParams}
+  ${opts.extraXml ?? ""}
+</Parameters>
+<ParameterRefs>
+  <ParameterRef Id="${APP_ID}_P-1_R-1" RefId="${APP_ID}_P-1"/>
+  <ParameterRef Id="${APP_ID}_P-2_R-2" RefId="${APP_ID}_P-2"/>
+  <ParameterRef Id="${APP_ID}_P-3_R-3" RefId="${APP_ID}_P-3"/>
+  ${inactiveRefs}
+  ${opts.extraRefXml ?? ""}
+</ParameterRefs>
+<ComObjectTable><ComObject Id="${APP_ID}_O-1" Name="c1" Text="c1" Number="1" FunctionText="f" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Disabled" UpdateFlag="Disabled"/></ComObjectTable>
+<ComObjectRefs><ComObjectRef Id="${APP_ID}_O-1_R-1" RefId="${APP_ID}_O-1"/></ComObjectRefs>
+<AddressTable MaxEntries="16"/>
+<AssociationTable MaxEntries="16"/>
+<LoadProcedures>
+  <LoadProcedure MergeId="2">
+    <LdCtrlRelSegment AppliesTo="full" LsmIdx="4" Size="${SIZE}" Mode="1" Fill="${opts.fill ?? "0"}"/>
+    <LdCtrlRelSegment AppliesTo="par" LsmIdx="4" Size="${SIZE}" Mode="0" Fill="${opts.fill ?? "0"}"/>
+  </LoadProcedure>
+  <LoadProcedure MergeId="4"><LdCtrlWriteRelMem AppliesTo="full,par" ObjIdx="4" Offset="0" Size="${SIZE}" Verify="true"/></LoadProcedure>
+</LoadProcedures>
+<Options${dipAttr}/>
+</Static>
+${moduleDefs}
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${APP_ID}_PB-1" Name="main" Text="Main">
+  <ParameterRefRef RefId="${APP_ID}_P-1_R-1"/>
+  ${opts.allActive ? "" : `<ParameterRefRef RefId="${APP_ID}_UP-1_R-1"/>`}
+  <ParameterRefRef RefId="${APP_ID}_P-2_R-2"/>
+  <ParameterRefRef RefId="${APP_ID}_P-3_R-3"/>
+  ${opts.extraBlockRefXml ?? ""}
+  <ComObjectRefRef RefId="${APP_ID}_O-1_R-1"/>
+</ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`;
+  };
+
+  test("DownloadInvisibleParameters=Background covers every declared parameter byte (bridging <31-byte fill gaps) while leaving undeclared gaps inside a <Union> outside the image", () => {
+    // Full parameter coverage across offsets 4..18 -> one contiguous 15-byte A_Memory_Write.
+    const fullXml = makeXml({ dip: "Background", includeGapParam: true });
+    const fullCfg = parseAppConfig(fullXml);
+    const fullTarget = buildRelativeSegmentTarget(fullCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    const fullCov = fullDownloadImageCoverage(fullCfg, fullTarget.owned, { fillByte: 0 });
+    for (let i = 0; i < SIZE; i++) {
+      const want = (i >= 4 && i <= 18) || (i >= 20 && i <= 22) || i === 60;
+      expect(Boolean(fullCov[i])).toBe(want);
+    }
+    const fullBuild = classify(fullCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(fullXml) });
+    const fullWrites = fullBuild.plan
+      .filter((s) => s.op === "writeSegment" && s.lsm === 4)
+      .map((s) => (s.op === "writeSegment" ? [s.offset, s.bytes.toString("hex")] : []));
+    expect(fullWrites).toEqual([[4, "68001b000000000000000000000001"], [60, "05"]]);
+
+    // With no <Parameter> at offset 8 (inside active <Union SizeInBit="88">), offset 8 stays outside
+    // the image and splits the write into 4..7 and 9..18 (matching ETS on M-035D_A-2002-10-DC1B).
+    const gapXml = makeXml({ dip: "Background", includeGapParam: false });
+    const gapCfg = parseAppConfig(gapXml);
+    const gapTarget = buildRelativeSegmentTarget(gapCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    const gapCov = fullDownloadImageCoverage(gapCfg, gapTarget.owned, { fillByte: 0 });
+    expect(gapCov[7]).not.toBe(0);
+    expect(gapCov[8]).toBe(0);
+    expect(gapCov[9]).not.toBe(0);
+    const gapBuild = classify(gapCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(gapXml) });
+    const gapWrites = gapBuild.plan
+      .filter((s) => s.op === "writeSegment" && s.lsm === 4)
+      .map((s) => (s.op === "writeSegment" ? [s.offset, s.bytes.toString("hex")] : []));
+    expect(gapWrites).toEqual([[4, "68001b00"], [9, "00000000000000000001"], [60, "05"]]);
+  });
+
+  test("DownloadInvisibleParameters=Background counts RGB/HSV TypeColor as 3 bytes, handles summed union bitOffset >= 8, and unset MinEtsVersion<5 uses declared-parameter coverage", () => {
+    for (const extraType of ["color", "hsv"] as const) {
+      const colorCfg = parseAppConfig(makeXml({ dip: "Background", extraType }));
+      const colorTarget = buildRelativeSegmentTarget(colorCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+      const colorCov = fullDownloadImageCoverage(colorCfg, colorTarget.owned, { fillByte: 0 });
+      expect([colorCov[19], colorCov[20], colorCov[21], colorCov[22], colorCov[23]]).toEqual([0, 0xff, 0xff, 0xff, 0]);
+    }
+
+    // Summed union + member bitOffset >= 8 (7 + 1 = 8): touches ONLY byte 8, leaving byte 7 untouched
+    // (neither bridged into writes nor counted as an unowned declared byte when active under Fill=255).
+    const shiftedUnion = `<Union SizeInBit="16"><Memory CodeSegment="${SEG}" Offset="7" BitOffset="7"/><Parameter Id="${APP_ID}_UP-SH" Name="sh" ParameterType="${APP_ID}_PT-1" Text="sh" Value="1" Offset="0" BitOffset="1"/></Union>`;
+    const shiftedRef = `<ParameterRef Id="${APP_ID}_UP-SH_R-1" RefId="${APP_ID}_UP-SH"/>`;
+    const shiftedXml = makeXml({ dip: "Background", allActive: true, extraXml: shiftedUnion, extraRefXml: shiftedRef });
+    const shiftedCfg = parseAppConfig(shiftedXml);
+    const shiftedTarget = buildRelativeSegmentTarget(shiftedCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    const shiftedCov = fullDownloadImageCoverage(shiftedCfg, shiftedTarget.owned, { fillByte: 0 });
+    expect([shiftedCov[6], shiftedCov[7], shiftedCov[8], shiftedCov[9]]).toEqual([0xff, 0, 0xff, 0]);
+    const shiftedFillXml = makeXml({
+      dip: "Background", fill: "255", allActive: true,
+      extraXml: shiftedUnion, extraRefXml: shiftedRef, extraBlockRefXml: `<ParameterRefRef RefId="${APP_ID}_UP-SH_R-1"/>`,
+    });
+    const shiftedFillCfg = parseAppConfig(shiftedFillXml);
+    const shiftedFillTarget = buildRelativeSegmentTarget(shiftedFillCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 255 })!;
+    expect(fullDownloadImageCoverage(shiftedFillCfg, shiftedFillTarget.owned)).toEqual(shiftedFillTarget.owned);
+
+    for (const minEts of ["3.0f", "4.0"]) {
+      const legacyCfg = parseAppConfig(makeXml({ minEts, includeGapParam: true }));
+      const legacyTarget = buildRelativeSegmentTarget(legacyCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+      const legacyCov = fullDownloadImageCoverage(legacyCfg, legacyTarget.owned, { fillByte: 0 });
+      expect(legacyCov.slice(8, 18).every((b) => b === 0xff)).toBe(true);
+    }
+  });
+
+  test("DownloadInvisibleParameters=None (including MinEtsVersion<5) or unset with MinEtsVersion>=5 stays owned-only", () => {
+    for (const opts of [{ dip: "None", minEts: "4.0" }, { dip: "None", minEts: "5.0" }, { minEts: "5.0" }, { minEts: "5.7.2" }, { minEts: "6.0" }]) {
+      const xml = makeXml({ ...opts, includeGapParam: true });
+      const cfg = parseAppConfig(xml);
+      const target = buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+      const cov = fullDownloadImageCoverage(cfg, target.owned, { fillByte: 0 });
+      expect(cov).toEqual(target.owned);
+      expect(cov.slice(8, 18).every((b) => b === 0)).toBe(true);
+      const build = classify(cfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(xml) });
+      const writes = build.plan
+        .filter((s) => s.op === "writeSegment" && s.lsm === 4)
+        .map((s) => (s.op === "writeSegment" ? [s.offset, s.bytes.toString("hex")] : []));
+      expect(writes).toEqual([[4, "68001b00"], [18, "01"], [60, "05"]]);
+    }
+  });
+
+  test("refuses unproven dataless background coverage cases with specific reasons", () => {
+    const refuseMsg = (fn: () => unknown, pattern: RegExp) => {
+      expect(fn).toThrow(expect.objectContaining({ code: "FULL_DOWNLOAD_SEGMENT_UNKNOWN", message: expect.stringMatching(pattern) }));
+    };
+
+    // Non-zero Fill on a filled allocation with unowned declared parameter bytes: refuse in both
+    // planFullDownload and direct fullDownloadImageCoverage(cfg, owned) omitting opts.fillByte;
+    // pass when every declared parameter byte is already owned.
+    const fillXml = makeXml({ dip: "Background", fill: "255", includeGapParam: true });
+    const fillCfg = parseAppConfig(fillXml);
+    const fillTarget = buildRelativeSegmentTarget(fillCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 255 })!;
+    refuseMsg(() => classify(fillCfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(fillXml) }), /Fill=0xff/);
+    refuseMsg(() => fullDownloadImageCoverage(fillCfg, fillTarget.owned), /Fill=0xff/);
+    const fillAllActCfg = parseAppConfig(makeXml({ dip: "Background", fill: "255", allActive: true }));
+    const fillAllActTarget = buildRelativeSegmentTarget(fillAllActCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 255 })!;
+    expect(fullDownloadImageCoverage(fillAllActCfg, fillAllActTarget.owned)).toEqual(fillAllActTarget.owned);
+
+    // Module parameters on a dataless Background segment: refuse.
+    const modCfg = parseAppConfig(makeXml({ dip: "Background", withModule: true }));
+    refuseMsg(() => fullDownloadImageCoverage(modCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /module parameter/);
+
+    // TypeRawData, unsupported TypeColor space (RGBW), TypeNone/unmodeled TypePicture with memory, fractional SizeInBit: refuse.
+    for (const extraType of ["raw", "rgbw", "none", "frac", "other"] as const) {
+      const cfg = parseAppConfig(makeXml({ dip: "Background", extraType }));
+      refuseMsg(() => fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unknown width/);
+    }
+    // Unaligned byte-oriented parameters (TypeColor/TypeText/TypeFloat at non-zero bit offset, or non-byte-multiple TypeText): refuse.
+    for (const extraType of ["color", "text", "float"] as const) {
+      const cfg = parseAppConfig(makeXml({ dip: "Background", extraType, extraBitOffset: 1 }));
+      refuseMsg(() => fullDownloadImageCoverage(cfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unaligned byte-oriented/);
+    }
+    const oddTextCfg = parseAppConfig(makeXml({ dip: "Background", extraType: "textOdd" }));
+    refuseMsg(() => fullDownloadImageCoverage(oddTextCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /unaligned byte-oriented/);
+
+    // Out-of-bounds parameter, missing CodeSegment, and unreferenced <Parameter> (no ParameterRef): refuse.
+    const oobCfg = parseAppConfig(makeXml({ dip: "Background", extraOffset: SIZE - 2 }));
+    refuseMsg(() => fullDownloadImageCoverage(oobCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /reaching offset/);
+    const noSegCfg = parseAppConfig(makeXml({
+      dip: "Background", allActive: true,
+      extraXml: `<Parameter Id="${APP_ID}_P-NOSEG" Name="ns" ParameterType="${APP_ID}_PT-8" Text="ns" Value="0"><Memory Offset="30" BitOffset="0"/></Parameter>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_P-NOSEG_R-1" RefId="${APP_ID}_P-NOSEG"/>`,
+    }));
+    refuseMsg(() => fullDownloadImageCoverage(noSegCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /no CodeSegment/);
+    const noSegUnionCfg = parseAppConfig(makeXml({
+      dip: "Background", allActive: true,
+      extraXml: `<Union SizeInBit="8"><Memory Offset="30" BitOffset="0"/><Parameter Id="${APP_ID}_UP-NOSEG" Name="uns" ParameterType="${APP_ID}_PT-8" Text="uns" Value="0" Offset="0" BitOffset="0"/></Union>`,
+      extraRefXml: `<ParameterRef Id="${APP_ID}_UP-NOSEG_R-1" RefId="${APP_ID}_UP-NOSEG"/>`,
+    }));
+    refuseMsg(() => fullDownloadImageCoverage(noSegUnionCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /no CodeSegment/);
+    const unrefCfg = parseAppConfig(makeXml({
+      dip: "Background", allActive: true,
+      extraXml: `<Parameter Id="${APP_ID}_P-UNREF" Name="ur" ParameterType="${APP_ID}_PT-8" Text="ur" Value="0"><Memory CodeSegment="${SEG}" Offset="30" BitOffset="0"/></Parameter>`,
+    }));
+    refuseMsg(() => fullDownloadImageCoverage(unrefCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /no ParameterRef/);
+
+    // Unproven option (MinEtsVersion unset, zero/malformed MinEtsVersion, or unknown DownloadInvisibleParameters)
+    // refuses when unowned params exist, and passes when every declared parameter byte is already owned.
+    for (const opts of [{ minEts: null }, { minEts: "0.0" }, { minEts: "3bogus" }, { dip: "All", minEts: "5.0" }]) {
+      const cfg = parseAppConfig(makeXml(opts));
+      const target = buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+      refuseMsg(() => fullDownloadImageCoverage(cfg, target.owned, { fillByte: 0 }), /DownloadInvisibleParameters/);
+    }
+    const allActCfg = parseAppConfig(makeXml({ minEts: null, allActive: true }));
+    const allActTarget = buildRelativeSegmentTarget(allActCfg, new Map(), 4, { ownIdleUnionDefaults: true, fullFill: 0 })!;
+    expect(fullDownloadImageCoverage(allActCfg, allActTarget.owned, { fillByte: 0 })).toEqual(allActTarget.owned);
+
+    // Dataless segment with <Mask> or mismatched ownership length: refuse.
+    const maskCfg = parseAppConfig(makeXml({ dip: "Background", mask: Buffer.alloc(SIZE, 0xff).toString("base64") }));
+    refuseMsg(() => fullDownloadImageCoverage(maskCfg, new Array(SIZE).fill(0), { fillByte: 0 }), /<Mask> without <Data>/);
+    const bgCfg = parseAppConfig(makeXml({ dip: "Background" }));
+    refuseMsg(() => fullDownloadImageCoverage(bgCfg, [0, 0], { fillByte: 0 }), /ownership has 2/);
+  });
 });
