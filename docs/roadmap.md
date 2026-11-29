@@ -111,9 +111,31 @@ depends on is hardware-proven.
   changes, so a parameter a change deactivates goes back to its `<Data>` template value
   ([findings.md](findings.md) §28). The structural flash does that; the plain parameter flash still
   writes only active parameters' bytes, leaving old values in bytes nothing reads.
-- **Idle unions in module instances.** The full download and the System B parameter flash write an
-  idle union's `DefaultUnionParameter` as ETS does, except in module instances, which no capture covers; there
-  those bytes stay unowned.
+- **Idle unions in module instances and under `DownloadInvisibleParameters="None"`.** The full download
+  and the System B parameter flash write an idle union's `DefaultUnionParameter` as ETS does, except in
+  module instances, which no capture covers (those bytes stay unowned). Open gap: on System B
+  applications declaring `DownloadInvisibleParameters="None"`, ETS keeps the `<Data>` template for
+  rejected user-facing `DefaultUnionParameter` members of idle unions, whereas Busforge still writes
+  their default.
+- **Hidden parameters in modular System B applications under `MinEtsVersion >= 5.0`.** Open gaps:
+  (1) `inModuleRegion()` currently collapses all `BaseOffset` allocators of a module instance into one
+  `[min, max]` span, suppressing inactive static parameter defaults sitting between two disjoint
+  allocators; (2) inactive non-union module-instance (`…_MI-…`) parameters are skipped even when
+  `hiddenParameterRule()` returns `"default"` (`MinEtsVersion >= 5.0` with no
+  `DownloadInvisibleParameters`), whereas ETS writes their defaults.
+- **System B com-object table sizing for `<ModuleDef>` (`BaseNumber`) objects.** Flat
+  `<Static><ComObjectTable>` declarations must stay sized to the declared maximum (hardware-proven
+  on the OpenKNX RaumController, where shortening the table below 1,359 caused a boot loop). In one
+  ETS wire capture of a modular application with flat objects (`1..17`) plus `<ModuleDef>`
+  (`BaseNumber`) objects up to declared `81`, ETS sized object 3 to the highest active module
+  object (`69`) rather than `81`; the exact rule distinguishing when ETS trims inactive
+  `<ModuleDef>` tail entries without violating flat-table firmware bounds is still open.
+- **Dataless System B segment image coverage across active `<Union>` tails.** On a dataless
+  `RelativeSegment` with `Fill="0"` and `DownloadInvisibleParameters="Background"`, ETS's image covers
+  the full parameter/union span so fill gaps shorter than 31 bytes (including inactive tail bytes of
+  an active `<Union>`) are bridged into a single `A_Memory_Write`, whereas Busforge marks only owned
+  bytes in-image and leaves unowned tail bytes to allocation fill (same final memory bytes and
+  `LoadedImage`, different wire service on the gap).
 - **Merged parameter load procedures.** Only a minimal single-segment subset of the declared
   procedures is executed; a procedure with image-property stamps the engine cannot compute is
   refused (`LOAD_STEP_UNSUPPORTED`).

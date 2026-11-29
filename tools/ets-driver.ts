@@ -787,6 +787,18 @@ async function clearSearch(): Promise<void> {
 export const isLockedDeleteDialogText = (text: string) =>
   textHasPhrase(text, "Validierung") && (textHasPhrase(text, "gesperrt") || textHasPhrase(text, "heruntergeladen"));
 
+const DELETE_PROGRESS_EXCLUDED = /feh[li1|]geschlagen|fehler|exception|gesperrt|wirklich|m[öo]chten/i;
+
+// Whether a dialog's OCR text is ETS's transient progress modal while deleting a device ("Löschen ... Gerät '...'
+// gelöscht. Gruppenadressen trennen ... 00:00 Geräte-Plug-in aufrufen ... 00:00 Lösche ... Abgeschlossen"), which only
+// offers "Abbrechen" and closes on its own once the deletion finishes. Requires both a delete-progress step marker
+// (tolerating OCR splitting/joining "Plug-in") and an elapsed step timer ("00:00") while excluding confirmation/failure
+// wording; emptyLine() also checks action buttons ("Ja"/"Löschen"/"OK") before treating a dialog as progress.
+export const isDeleteProgressDialogText = (text: string) =>
+  !DELETE_PROGRESS_EXCLUDED.test(text)
+  && /\b\d{2}:\d{2}\b/.test(text)
+  && (textHasPhrase(text, "Gruppenadressen trennen") || /ger[äa]te[\s-]*plug[\s-]*in\s+aufrufen/i.test(text));
+
 // Every device of line 1.1 deleted; the deletion's confirmation, where ETS asks, given.
 async function emptyLine(s: Screen): Promise<void> {
   for (let attempt = 0; ; attempt++) {
@@ -798,15 +810,24 @@ async function emptyLine(s: Screen): Promise<void> {
     await sleep(1000);
     key("Delete");
     await sleep(2500);
-    for (let d = 0; ; d++) {
+    for (let d = 0, progressSince: number | null = null; ; ) {
       const png = s.snap();
       const box = dialogBox(png);
       if (!box) break;
       const text = dialogText(png, box) ?? "";
       if (isLockedDeleteDialogText(text)) fail(`ETS refuses to delete line 1.1's device (locked by an active operation): ${text.slice(0, 200)}`);
+      const yes = ["Ja", "Löschen", "OK"].map((b) => findText(dialogButtons(png, box), b)[0]).find(Boolean);
+      if (!yes && isDeleteProgressDialogText(text)) {
+        progressSince ??= Date.now();
+        if (Date.now() - progressSince >= 30_000) fail(`ETS did not finish deleting line 1.1's device within 30 s: ${text.slice(0, 200)}`);
+        await sleep(1000);
+        continue;
+      }
+      progressSince = null;
       if (d === 3) fail(`ETS keeps showing a dialog on deleting a device: ${text.slice(0, 200)}`);
-      const yes = ["Ja", "Löschen", "OK"].map((b) => findText(dialogButtons(png, box), b)[0]).find(Boolean) ?? fail(`ETS asks something on deleting a device that the driver does not know: ${text.slice(0, 200)}`);
+      if (!yes) return fail(`ETS asks something on deleting a device that the driver does not know: ${text.slice(0, 200)}`);
       click(yes.cx, yes.cy);
+      d++;
       await sleep(2000);
     }
   }
@@ -955,22 +976,42 @@ export const catalogueGroups = reader("catalogueGroups", (png: string, grid: Reg
 // it parses as the unit's.
 export function pickCatalogueRow<E extends CatalogueEntry>(entries: E[], orderNumber: string, applicationId: string, manufacturer?: string): { hit: E; rows: number; exact: boolean } | { refused: string } {
   const want = catalogueIdentity(applicationId);
-  // A device type reads with its "$" as "S", "3" or doubled "S$", an O for a 0, a T for a 7 and an S for a 5
-  // ("SOOB6" for $00B6, "S$FEO1" for $FE01, "SAOAT" for $A0A7, "ATD6" for A7D6, "SOSE2" for $05E2); a fingerprint the same.
-  const hexKey = (v: string) => v.toUpperCase().replace(/^(?:[$S3]|S\$)(?=[0-9A-FOST]{4}$)/, "").replace(/O/g, "0").replace(/T/g, "7").replace(/S/g, "5");
-  const atTypeAndVersion = entries.filter((e) => e.version === want.version && hexKey(e.deviceType) === hexKey(want.deviceType));
+  // OCR reads O/Q for 0, T for 7 and S for 5 ("SOOB6" for $00B6, "S$FEO1" for $FE01, "SAOAT" for $A0A7, "ATD6" for
+  // A7D6, "SOSE2" for $05E2, "SFFS5O" for $FF50, "SOQ10F" for $010F). Device types always carry ETS's leading "$":
+  // strip literal "S$"/"$" unconditionally (including dropped digits such as "$FF5"), and strip a leading "S"/"3"
+  // (misread "$") when at least 4 characters follow; fingerprints carry no "$", so only fold hex confusions there.
+  const foldHex = (v: string) => v.toUpperCase().replace(/[OQ]/g, "0").replace(/T/g, "7").replace(/S/g, "5");
+  const deviceTypeKey = (v: string) => foldHex(v.toUpperCase().replace(/^(?:S\$|\$)|^[S3](?=.{4,}$)/, ""));
+  const fpKey = (v: string) => foldHex(v);
+  const wantType = deviceTypeKey(want.deviceType), wantFp = fpKey(want.fingerprint);
+  const atTypeAndVersion = entries.filter((e) => e.version === want.version && deviceTypeKey(e.deviceType) === wantType);
   const madeBy = (e: CatalogueEntry) => manufacturer !== undefined && e.manufacturer !== undefined && editDistance(nameKey(e.manufacturer), nameKey(manufacturer)) <= Math.max(2, Math.floor(nameKey(manufacturer).length / 5));
-  const candidates = atTypeAndVersion.some(madeBy) ? atTypeAndVersion.filter(madeBy) : atTypeAndVersion;
+  const narrow = (pool: E[]) => (pool.some(madeBy) ? pool.filter(madeBy) : pool);
+  const candidates = narrow(atTypeAndVersion);
   const read = () => entries.map((e) => `${e.orderNumber ? `${e.orderNumber} ` : ""}${e.deviceType} ${e.version} ${e.fingerprint}`).join("; ");
-  const hits = candidates.filter((e) => hexKey(e.fingerprint) === hexKey(want.fingerprint));
+  const hits = candidates.filter((e) => fpKey(e.fingerprint) === wantFp);
   if (hits.length) return { hit: hits[0], rows: hits.length, exact: true };
+  // When no row matches all three fields exactly, check rows with exact version and exact fingerprint whose OCR device
+  // type is malformed (not 4 clean hex digits, e.g. split/duplicated/dropped glyph) at edit distance <= 1 before
+  // falling back to a fuzzy fingerprint match (refuse if a clean-type candidate is also at fingerprint distance <= 1).
+  // A clean 4-hex-digit device type that differs is never taken, and exact identity is checked against export.knxproj.
+  const nearType = narrow(entries.filter((e) => {
+    const dt = deviceTypeKey(e.deviceType);
+    return e.version === want.version && fpKey(e.fingerprint) === wantFp && !/^[0-9A-F]{4}$/.test(dt) && editDistance(dt, wantType) <= 1;
+  }));
+  const readings = [...new Set(candidates.map((e) => fpKey(e.fingerprint)))];
+  const distance = readings.map((f) => editDistance(f, wantFp));
+  const best = distance.length ? Math.min(...distance) : Infinity;
+  if (nearType.length) {
+    if (best <= 1 || new Set(nearType.map((e) => deviceTypeKey(e.deviceType))).size > 1) {
+      return { refused: `ambiguous catalogue rows with order number ${orderNumber} for ${applicationId} (read: ${read()})` };
+    }
+    return { hit: nearType[0], rows: nearType.length, exact: false };
+  }
   if (candidates.length === 0) return { refused: `no catalogue row with order number ${orderNumber} runs ${applicationId} (read: ${read()})` };
   // Rows that read one fingerprint alike are taken as one application (OCR misreads its text the same way each time).
-  const readings = [...new Set(candidates.map((e) => hexKey(e.fingerprint)))];
-  const distance = readings.map((f) => editDistance(f, hexKey(want.fingerprint)));
-  const best = Math.min(...distance);
   if (distance.filter((d) => d === best).length > 1) return { refused: `${candidates.length} catalogue rows with order number ${orderNumber} at ${want.deviceType} ${want.version} read no fingerprint closest to ${want.fingerprint} alone (read: ${read()})` };
-  const rows = candidates.filter((e) => hexKey(e.fingerprint) === readings[distance.indexOf(best)]);
+  const rows = candidates.filter((e) => fpKey(e.fingerprint) === readings[distance.indexOf(best)]);
   return { hit: rows[0], rows: rows.length, exact: false };
 }
 
@@ -1176,7 +1217,10 @@ async function insertProduct(s: Screen, dir: string, orderNumber: string, applic
   if ("refused" in picked) return fail(`${picked.refused}${unread}`);
   console.log(`inserting the catalogue row read as ${picked.hit.manufacturer ?? "?"}${picked.hit.orderNumber ? ` ${picked.hit.orderNumber}` : ""} ${picked.hit.deviceType} ${picked.hit.version} ${picked.hit.fingerprint}`);
   if (picked.rows > 1) console.log(`${picked.rows} catalogue rows under order number ${orderNumber} run ${applicationId}: the first inserted`);
-  if (!picked.exact) console.log(`the catalogue row inserted reads its fingerprint as ${picked.hit.fingerprint}, not ${catalogueIdentity(applicationId).fingerprint}: what it runs is checked after the insert`);
+  if (!picked.exact) {
+    const want = catalogueIdentity(applicationId);
+    console.log(`the catalogue row inserted reads as ${picked.hit.deviceType} ${picked.hit.version} ${picked.hit.fingerprint}, not ${want.deviceType} ${want.version} ${want.fingerprint}: what it runs is checked after the insert`);
+  }
   const hit = picked.hit;
   click(500, hit.y);
   await sleep(1500);

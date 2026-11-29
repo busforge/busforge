@@ -670,7 +670,9 @@ Several parameters, and union members, share one byte. Owning every byte a writt
 touches, and filling the byte's other bits from the application's `<Data>` template, is wrong. On
 the GVS AMMA byte 64 holds "Output 3&4 function" in its top two bits and that channel's unions in
 the rest. With the channel disabled the unions are idle; the full download writes their
-`DefaultUnionParameter` (0), as ETS does. A parameter flash that writes the template's 1s beside the
+`DefaultUnionParameter` (0), as ETS does (open gap: under `DownloadInvisibleParameters="None"`, ETS
+keeps `<Data>` for rejected user-facing `DefaultUnionParameter` members of idle unions rather than
+writing their default, see [roadmap.md](roadmap.md)). A parameter flash that writes the template's 1s beside the
 two owned bits (`00` becomes `3f`) passes its read-back, because the device holds exactly what was
 written. The firmware does not ignore those bits: at the next group-address flash it sets the
 Communication, Read and Transmit flags of object 8 in the com-object table by itself while the

@@ -309,7 +309,11 @@ that preserves a working device and one that corrupts a channel.
   default.** ETS writes every such default and the device holds it: without this fallback, a freshly
   ETS-flashed power supply misses 51 bytes of its image.
 - **A `<Union>` member or a module-instance (`…_MI-…`) parameter is owned only when it is the
-  ACTIVE branch.** Overlapping branches must not all be written.
+  ACTIVE branch.** Overlapping branches must not all be written. Open gaps against ETS captures:
+  under `MinEtsVersion` 5 or later without `DownloadInvisibleParameters`, ETS writes inactive
+  non-union module-instance parameters at their defaults, and under `DownloadInvisibleParameters="None"`
+  ETS keeps the `<Data>` template for rejected user-facing `DefaultUnionParameter` members of idle
+  unions rather than writing their default (see [roadmap.md](roadmap.md)).
 - **An inactive `Access="None"` plain parameter follows [R14](load-procedures.md#the-rules-by-level)
   where ETS captures prove it, and refuses (`PARAM_HIDDEN_UNSUPPORTED`) otherwise.** On System B
   without `DownloadInvisibleParameters` and with `MinEtsVersion` 5 or later, ETS writes inactive
@@ -347,7 +351,10 @@ that preserves a working device and one that corrupts a channel.
   memory of the simple-channel variant. The top-level variant's parameters still parse and
   still carry an offset there, but the memory belongs to the module instance, so an inactive
   top-level parameter whose offset falls inside an active module region must not be written.
-  Owning it would push a default into channel memory.
+  Owning it would push a default into channel memory. Open gap: Busforge currently computes one
+  `[min, max]` span per module instance across all of its `BaseOffset` allocators; when a module
+  uses two disjoint allocators with static parameters between them, inactive static defaults in
+  that gap are wrongly suppressed (see [roadmap.md](roadmap.md)).
 
 Consequence and scope: re-configuring an already-commissioned device is safe, because the
 ETS-computed regions are preserved. A first-time commissioning of a complex module device
@@ -627,7 +634,12 @@ gets the table: where `<Static><ComObjectTable>` declares flat objects, ETS writ
 count with every entry `0x0000`, and so does Busforge. On a modular application whose
 `<ComObjectTable />` declares no flat objects and whose active configuration reaches zero
 communication objects (such as the VIMAR 01506 at defaults), ETS allocates 2 bytes and writes count
-0 (`00 00`), and Busforge writes the same.
+0 (`00 00`), and Busforge writes the same. Applications that declare flat objects up to a fixed
+upper bound (such as the OpenKNX RaumController, up to 1,359) must keep the full declared table
+length (see below); an open gap remains for `<ModuleDef>` (`BaseNumber`) objects, where one ETS
+wire capture of a modular application with flat objects plus active module instances shows ETS
+sizing object 3 to the highest active module object (69) rather than the highest inactive declared
+module object (81) while Busforge keeps the declared maximum (see [roadmap.md](roadmap.md)).
 
 The size field is the KNX "value field type" code, which is genuinely irregular (5 bytes is
 code 15, not 11), so it is written out rather than computed. The size comes from ETS's
@@ -646,13 +658,17 @@ bus arbitration order, not data.
    than the highest com-object number the firmware actually uses, the device reads and
    writes past the end of its own heap array.
 
-So the table must be as long as the highest com-object number the application **declares** (across
-every choose branch and every module instance), not the highest number the current configuration
+So the table must be as long as the highest com-object number the application **declares** across
+every flat `<Static><ComObjectTable>` entry and every choose branch (and today Busforge applies the
+same declared maximum to module instances), not merely the highest number the current configuration
 activates. Sizing it to the active maximum was hardware-fatal: an OpenKNX application declares
 objects up to 1359 and its modules address them by fixed number, so a table claiming 138 sent the
-firmware off the end of its array on boot, and the device death-looped and reverted to factory. The
-one captured exception is a modular application with an empty `<ComObjectTable />` and zero active
-com-objects, where ETS allocates 2 bytes (`00 00`, count 0). `buildDeviceConfig` reports
+firmware off the end of its array on boot, and the device death-looped and reverted to factory. For
+modular applications with `<ModuleDef>` (`BaseNumber`) objects, Busforge handles the empty
+`<ComObjectTable />` / zero-active-objects case as 2 bytes (`00 00`, count 0); trimming inactive
+`<ModuleDef>` tail entries when at least one module object is active (as observed in one ETS wire
+capture at count 69 vs declared 81) remains open until the general rule is established without
+violating flat-table firmware bounds ([roadmap.md](roadmap.md)). `buildDeviceConfig` reports
 `maxComObjectNumber` and `buildComObjectTable` sizes to it.
 
 ### The Communication flag on unlinked objects

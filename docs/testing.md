@@ -1172,6 +1172,14 @@ HA_TOKEN=... BUSFORGE_CORPUS=... bun run tools/ets-driver.ts batch <catalogue-li
   restart that leaves the comparison whole is only named.
 - **Before it starts**, the bench host must be kept awake (it sleeps in the evening otherwise): the batch
   reads its keep-awake switch in Home Assistant (`HA_TOKEN`) and refuses to start where it is not on.
+- **Line cleanup and catalogue matching.** During line 1.1 cleanup (`emptyLine`), ETS's transient
+  delete progress modal (`Gruppenadressen trennen` / `Geräte-Plug-in aufrufen`, which only offers
+  `Abbrechen` and closes on its own) is waited out up to 30 s (`isDeleteProgressDialogText`, excluding
+  confirmations and failure dialogs) rather than treated as an unknown dialog. In the catalogue
+  properties panel (`pickCatalogueRow`), when no row matches device type, version, and fingerprint
+  exactly, an unambiguous edit-distance-1 fallback on malformed (non-4-hex-digit) OCR device types
+  selects the row whose version and fingerprint match exactly (clean differing 4-hex-digit device
+  types stay refused, and exact identity is still verified against `export.knxproj` after insert).
 - **A failure of a row** is classified by its message (`classifyFailure`, `tools/ets-batch.ts`):
   - ETS gone (its window, under any step), a locked-device delete validation refusal (a previous stuck
     operation holding line 1.1), a lingering non-ETS window left on the display, or one of ETS's internal

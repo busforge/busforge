@@ -5,7 +5,7 @@ import { gzipSync } from "node:zlib";
 import { catalogueXml } from "./corpus.ts";
 import { corpusDescribe } from "./corpus-test.ts";
 import { BATCH_LOG, CATALOGUE_LIST_FORMAT, readResult, RESULT_FORMAT, rowDirOf, type RowKind, type RowResult } from "./ets-batch.ts";
-import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
+import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isDeleteProgressDialogText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
 import { tempDir } from "./test-temp.ts";
 
 test("a catalogue batch halves after a refusal and grows from the last size that loaded", () => {
@@ -339,6 +339,76 @@ test("isLockedDeleteDialogText matches ETS's locked-device validation failure an
   expect(isLockedDeleteDialogText("A\\ Validierung fehigeschlagen Linie 1.1 TP Linie' geloéscht Ein oder mehrere Gerate sind zur Bearbeitung gesperrt. Wahrscheinlich werden diese Gerate gerade heruntergeladen. Y OK")).toBe(true);
   expect(isLockedDeleteDialogText("Möchten Sie das ausgewählte Gerät wirklich löschen? Ja Nein")).toBe(false);
   expect(isLockedDeleteDialogText("Validierung fehlgeschlagen Ungültige Adresse")).toBe(false);
+});
+
+test("isDeleteProgressDialogText matches ETS's transient delete progress modal and rejects confirmation, failure, and locked dialogs", () => {
+  expect(isDeleteProgressDialogText("Loschen ... Gerat ‘1.1.55 ST_KX_BS138E' geloscht. Gruppenadressen trennen ¥ 00:00 Gerate-Plug-in aufrufen. ¥ 00:00 Losche ¥ 00:00 Abgeschlossen + 00:00 <a Abbrechen")).toBe(true);
+  expect(isDeleteProgressDialogText("Löschen ... Gerät '1.1.55 OK Controller' gelöscht. Gruppenadressen trennen 00:00 Abbrechen")).toBe(true);
+  expect(isDeleteProgressDialogText("Löschen ... Gerät '1.1.10' gelöscht. Geräte-Plug-in aufrufen. 00:00 Abbrechen")).toBe(true);
+  expect(isDeleteProgressDialogText("Löschen ... Gerät '1.1.10' gelöscht. Geräte-Plug- in aufrufen. 00:00 Abbrechen")).toBe(true);
+  expect(isDeleteProgressDialogText("Löschen ... Gerät '1.1.10' gelöscht. Geräte-Plugin aufrufen. 00:00 Abbrechen")).toBe(true);
+  expect(isDeleteProgressDialogText("Gruppenadressen trennen? Ja Nein")).toBe(false);
+  expect(isDeleteProgressDialogText("Gruppenadressen trennen? Löschen Abbrechen")).toBe(false);
+  expect(isDeleteProgressDialogText("Löschen fehlgeschlagen Gruppenadressen trennen 00:00 Abbrechen")).toBe(false);
+  expect(isDeleteProgressDialogText("Möchten Sie die markierten Objekte wirklich löschen? Ja Nein")).toBe(false);
+  expect(isDeleteProgressDialogText("Validierung fehlgeschlagen Ein oder mehrere Geräte sind zur Bearbeitung gesperrt")).toBe(false);
+});
+
+test("pickCatalogueRow falls back to edit-distance-1 malformed device type when version and fingerprint match exactly", () => {
+  // Real OCR readings where Tesseract split, duplicated, or dropped one glyph inside the $XXXX device type.
+  expect(pickCatalogueRow(
+    [{ deviceType: "SFFS5O", version: "1.3", fingerprint: "F655", manufacturer: "IMI Hydronic Engineering" }],
+    "3222240130X",
+    "M-0052_A-FF50-13-F655",
+  )).toMatchObject({ exact: false, rows: 1 });
+  expect(pickCatalogueRow(
+    [{ deviceType: "SOQ10F", version: "1.1", fingerprint: "6A03", manufacturer: "CNS" }],
+    "DT202015",
+    "M-023F_A-010F-11-6A03",
+  )).toMatchObject({ exact: false, rows: 1 });
+  expect(pickCatalogueRow(
+    [{ deviceType: "$FF5", version: "1.3", fingerprint: "F655", manufacturer: "IMI Hydronic Engineering" }],
+    "3222240130X",
+    "M-0052_A-FF50-13-F655",
+  )).toMatchObject({ exact: false, rows: 1 });
+  // Exact-fingerprint malformed row beats a clean-type row whose fingerprint differs by > 1.
+  const wrongClean = { deviceType: "$FF50", version: "1.3", fingerprint: "0000", manufacturer: "Other" };
+  const rightNear = { deviceType: "SFFS5O", version: "1.3", fingerprint: "F655", manufacturer: "IMI Hydronic Engineering" };
+  expect(pickCatalogueRow([wrongClean, rightNear], "3222240130X", "M-0052_A-FF50-13-F655")).toMatchObject({ hit: rightNear, exact: false, rows: 1 });
+  // Competing clean-type row at fingerprint distance 1 and malformed-type exact-fingerprint row refuse as ambiguous.
+  expect(pickCatalogueRow(
+    [{ deviceType: "$FF50", version: "1.3", fingerprint: "F656" }, rightNear],
+    "3222240130X",
+    "M-0052_A-FF50-13-F655",
+  )).toHaveProperty("refused");
+  // Manufacturer narrowing applies inside the malformed device-type fallback too.
+  const mfrA = { deviceType: "SFFS5O", version: "1.3", fingerprint: "F655", manufacturer: "Other Brand" };
+  const mfrB = { deviceType: "SFF5OO", version: "1.3", fingerprint: "F655", manufacturer: "IMI Hydronic Engineering" };
+  expect(pickCatalogueRow([mfrA, mfrB], "3222240130X", "M-0052_A-FF50-13-F655", "IMI Hydronic Engineering")).toMatchObject({ hit: mfrB, exact: false, rows: 1 });
+  // Clean 4-hex-digit differing device type (even at distance 1), malformed distance > 1, wrong version, or wrong fingerprint stay refused.
+  expect(pickCatalogueRow([{ deviceType: "$FF51", version: "1.3", fingerprint: "F655" }], "3222240130X", "M-0052_A-FF50-13-F655")).toHaveProperty("refused");
+  expect(pickCatalogueRow([{ deviceType: "SFFS55O", version: "1.3", fingerprint: "F655" }], "3222240130X", "M-0052_A-FF50-13-F655")).toHaveProperty("refused");
+  expect(pickCatalogueRow([{ deviceType: "SFFS5O", version: "1.2", fingerprint: "F655" }], "3222240130X", "M-0052_A-FF50-13-F655")).toHaveProperty("refused");
+  expect(pickCatalogueRow([{ deviceType: "SFFS5O", version: "1.3", fingerprint: "F656" }], "3222240130X", "M-0052_A-FF50-13-F655")).toHaveProperty("refused");
+  // Two distinct malformed distance-1 device type readings with the same version and fingerprint stay refused as ambiguous,
+  // even when another clean-type row with a distant fingerprint is also present (never falls through to the distant row).
+  expect(pickCatalogueRow(
+    [
+      { deviceType: "SFFS5O", version: "1.3", fingerprint: "F655" },
+      { deviceType: "SFF5OO", version: "1.3", fingerprint: "F655" },
+    ],
+    "3222240130X",
+    "M-0052_A-FF50-13-F655",
+  )).toHaveProperty("refused");
+  expect(pickCatalogueRow(
+    [
+      { deviceType: "SFFS5O", version: "1.3", fingerprint: "F655" },
+      { deviceType: "SFF5OO", version: "1.3", fingerprint: "F655" },
+      { deviceType: "$FF50", version: "1.3", fingerprint: "0000" },
+    ],
+    "3222240130X",
+    "M-0052_A-FF50-13-F655",
+  )).toHaveProperty("refused");
 });
 
 test("needsEtsRestart restarts ETS on restart-classified failures and active-download failures, never on pause", () => {
