@@ -1157,15 +1157,16 @@ HA_TOKEN=... BUSFORGE_CORPUS=... bun run tools/ets-driver.ts batch <catalogue-li
   moved aside under `<out>/.interrupted/` and the row runs again from its start. A batch stopped by a signal
   stops its simulator with it.
 - **The unit.** An application with an own unit runs on it; every other on its catalogue unit. Before opening ETS
-  for a catalogue-unit row, the runner pre-checks `chooseDonor()` and `productIdentity()` (which validates
-  `productUnit()`) against the application's XML in ETS's local `ProductStore` (read-only over ssh from the bench
-  host, or from `--product-store <dir>`; disabled with `--no-precheck`). When either refuses it (`no donor`,
-  `no product unit`, or `no catalogue unit`), the row ends `sim-refused` directly (`sim-refused.txt` and
-  `batch-result.json`) without driving ETS; when the ProductStore file is missing, unreadable, malformed or disagrees
-  on application id or mask, the fallback reason is logged to `batch.log` and the row runs through the normal ETS
-  export path. A catalogue row that ETS fails on a `Required data mismatch` runs again with what ETS required, up to
-  three rounds; each earlier run is kept under `<out>/.attempts/`. No donor for the row's mask, or a product identity
-  the donor cannot carry, ends the row `sim-refused` before any download. A unit that refused a request of
+  for a catalogue-unit row, the runner pre-checks `chooseDonor()` and full `catalogueUnit()` validation (which checks
+  `productUnit()`, `productIdentity()`, and the donor property overlay, including property-length mismatches such as
+  `0/15`) against the application's XML in ETS's local `ProductStore` (read-only over ssh from the bench host, or from
+  `--product-store <dir>`; disabled with `--no-precheck`). When any of them refuses it (`no donor`, `no product unit`,
+  or `no catalogue unit`), the row ends `sim-refused` directly (`sim-refused.txt` and `batch-result.json`) without
+  driving ETS; when the ProductStore file is missing, unreadable, malformed or disagrees on application id or mask, the
+  fallback reason is logged to `batch.log` and the row runs through the normal ETS export path. A catalogue row that ETS
+  fails on a `Required data mismatch` runs again with what ETS required, up to three rounds; each earlier run is kept
+  under `<out>/.attempts/`. No donor for the row's mask, or a product identity the donor cannot carry, ends the row
+  `sim-refused` before any download. A unit that refused a request of
   ETS's run ends the written row `sim-refused`, whatever ETS made of the missing answer (ETS's message
   beside the refusal), as `tools/ets-sweep.ts` reads ETS's side of a row (Busforge's run, which the batch
   does not make, can still make the row `busforge-only` when it is judged); a refusal after the unit's

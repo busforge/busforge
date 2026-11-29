@@ -323,6 +323,15 @@ corpusDescribe("a catalogue unit's donor", () => {
       .toMatchObject({ kind: "refused", why: expect.stringContaining("no catalogue unit: the application's program id") });
     expect(precheckDonor(baseApp, injectLoad('<LdCtrlCompareProp ObjIdx="4" PropId="13" InlineData="0000000000" />')))
       .toMatchObject({ kind: "donor", donor: MEANWELL_KNX40E });
+
+    // Donor-overlay refusals inside catalogueUnit() (0/15 shorter than donor, non-zero tail past donor length,
+    // masked compare on unshown property) are also caught offline with the exact `no catalogue unit:` message.
+    expect(precheckDonor(baseApp, injectLoad('<LdCtrlCompareProp ObjIdx="0" PropId="15" InlineData="42582d3531342d7878" />')))
+      .toEqual({ kind: "refused", why: "no catalogue unit: 0/15: product: LdCtrlCompareProp 0/15 42582d3531342d7878 gives 9 octets 42582d3531342d7878, the donor answers 10; what the unit answers after them is not given" });
+    expect(precheckDonor(baseApp, injectLoad('<LdCtrlCompareProp ObjIdx="0" PropId="15" InlineData="42582d3531342d78780001" />')))
+      .toEqual({ kind: "refused", why: "no catalogue unit: 0/15: product: LdCtrlCompareProp 0/15 42582d3531342d78780001 gives 11 octets 42582d3531342d78780001, past the donor's 10, and not zero there" });
+    expect(precheckDonor(baseApp, injectLoad('<LdCtrlCompareProp ObjIdx="0" PropId="200" InlineData="01" Mask="01" />')))
+      .toEqual({ kind: "refused", why: "no catalogue unit: 0/200: product: LdCtrlCompareProp 0/200 01 mask 01 gives only the bits 01 of it, and donor meanwell-knx40e never showed it" });
   });
 });
 

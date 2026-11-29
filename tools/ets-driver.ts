@@ -55,9 +55,10 @@
 //
 // THE BATCH (runBatch). The rows of the catalogue list (tools/ets-catalogue.ts) in its order, each written as a row is
 // under <out>/<application>/defaults/ with batch-result.json beside it (tools/ets-batch.ts: resume, failure classes,
-// batch.log). Before driving ETS for a catalogue-unit row, the runner pre-checks chooseDonor() and productIdentity()
-// (which validates productUnit()) against the application's XML in ETS's local ProductStore (read-only over ssh from
-// the bench host, or from --product-store <dir>, disabled with --no-precheck); a donor or product-unit refusal writes
+// batch.log). Before driving ETS for a catalogue-unit row, the runner pre-checks chooseDonor() and full
+// catalogueUnit() construction (validating productUnit(), productIdentity(), and donor property overlay/length/compare
+// checks) against the application's XML in ETS's local ProductStore (read-only over ssh from the bench host, or from
+// --product-store <dir>, disabled with --no-precheck); a donor, product-unit or catalogue-unit refusal writes
 // sim-refused.txt and batch-result.json directly without touching ETS, while a missing, unreadable or malformed
 // ProductStore file falls back to the normal ETS export path. Before it starts, the bench host must be kept awake:
 // Home Assistant's switch.x390_wach on (HA_TOKEN; the host sleeps in the evening without it). Before each row ETS is
@@ -2384,11 +2385,12 @@ export async function readProductStoreApp(manufacturer: string, application: str
   });
 }
 
-// Offline donor and product-identity pre-check for one batch row before ETS is opened: own-unit rows proceed directly
-// to ETS; otherwise chooseDonor() and productIdentity() (which validates productUnit()) run against the application's
-// ProductStore XML. A refusal returns `{ refused }` so the caller writes sim-refused.txt and the batch result without
-// touching ETS; missing, unreadable or malformed ProductStore data returns `{ proceed: true, fallback }` so the batch
-// falls back to the normal ETS export path.
+// Offline donor and catalogue-unit pre-check for one batch row before ETS is opened: own-unit rows proceed directly
+// to ETS; otherwise chooseDonor() and full catalogueUnit() validation (including productUnit(), productIdentity(), and
+// donor property overlay/length/compare checks) run against the application's ProductStore XML. A refusal returns
+// `{ refused }` so the caller writes sim-refused.txt and the batch result without touching ETS; missing, unreadable or
+// malformed ProductStore data returns `{ proceed: true, fallback }` so the batch falls back to the normal ETS export
+// path. Non-refusal donor-model errors (such as a missing or broken corpus) propagate to stop the batch loudly.
 export async function batchRowPrecheck(
   row: Pick<ListRow, "application" | "manufacturer" | "mask">,
   readApp: (manufacturer: string, application: string) => Promise<{ bytes: Buffer } | { fallback: string }> | { bytes: Buffer } | { fallback: string },

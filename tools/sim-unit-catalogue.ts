@@ -39,8 +39,8 @@ export interface CatalogueUnitSpec {
   id: string;
   name: string;
   application: string;
-  // The application program's XML (its manufacturer document): a catalogue row's comes from the row's own export,
-  // not from the corpus's catalogue/ (tools/ets-sweep.ts).
+  // The application program's XML (its manufacturer document): a catalogue row's comes from the row's own export
+  // (or from ETS's normalized ProductStore XML during offline pre-check), not from the corpus's catalogue/ (tools/ets-sweep.ts).
   appXml: string;
   // The donor's interface: the simulator's, which ETS and Busforge reach the unit through.
   interfaceIa: number;
@@ -335,16 +335,22 @@ function collectedProperty(u: SimUnitSpec, key: string): Shown {
   return shown.get(key) ?? "not read";
 }
 
-// A System B donor's segment map from its model, cached per spec for segmentAllocationRefusal.
-const donorSegments = new WeakMap<SimUnitSpec, ReadonlyMap<number, { at: number; size: number }>>();
-function systemBDonorSegments(u: SimUnitSpec): ReadonlyMap<number, { at: number; size: number }> {
-  let segs = donorSegments.get(u);
-  if (!segs) {
-    const m = unitModel(u);
-    segs = m.kind === "system-b" ? m.model.segments : new Map();
-    donorSegments.set(u, segs);
+// A donor's unit model from its collection and catalogue, cached per spec (neither changes while a process runs,
+// and every consumer copies or reads it without mutating it).
+const donorModels = new WeakMap<SimUnitSpec, UnitModel>();
+function donorUnitModel(u: SimUnitSpec): UnitModel {
+  let m = donorModels.get(u);
+  if (!m) {
+    m = unitModel(u);
+    donorModels.set(u, m);
   }
-  return segs;
+  return m;
+}
+
+const EMPTY_SEGMENTS: ReadonlyMap<number, { at: number; size: number }> = new Map();
+function systemBDonorSegments(u: SimUnitSpec): ReadonlyMap<number, { at: number; size: number }> {
+  const m = donorUnitModel(u);
+  return m.kind === "system-b" ? m.model.segments : EMPTY_SEGMENTS;
 }
 
 // Contiguous [start, end) ranges of an MV-0701 donor's collected memory, cached per spec.
@@ -352,7 +358,7 @@ const donorMemoryRanges = new WeakMap<SimUnitSpec, readonly { start: number; end
 function memoryMappedDonorRanges(u: SimUnitSpec): readonly { start: number; end: number }[] {
   let ranges = donorMemoryRanges.get(u);
   if (!ranges) {
-    const m = unitModel(u);
+    const m = donorUnitModel(u);
     if (m.kind !== "memory-mapped") ranges = [];
     else {
       const addrs = [...m.model.memory.keys()].sort((a, b) => a - b);
@@ -479,11 +485,15 @@ export type PrecheckOutcome =
   | { kind: "refused"; why: string }
   | { kind: "fallback"; why: string };
 
-// Offline donor and product-identity pre-check for `application` against an ETS ProductStore application file (`raw`,
-// plain or gzipped XML). Returns the exact chooseDonor() / productIdentity() verdict when the file decodes strictly as
-// UTF-8, validates as well-formed XML, parses cleanly and matches `application` (and `mask`, when given, as "07B0" or
-// "MV-07B0"), or `fallback` when the file is truncated, corrupt, unparseable, or disagrees on identity so the batch
-// runner falls back to ETS's export instead of refusing on broken local data.
+const PID_HARDWARE_TYPE = 78;
+
+// Offline donor and catalogue-unit pre-check for `application` against an ETS ProductStore application file (`raw`,
+// plain or gzipped XML). Runs chooseDonor() and full catalogueUnit() construction (validating productUnit(),
+// productIdentity(), and donor property overlay/length/compare checks) when the file decodes strictly as UTF-8,
+// validates as well-formed XML, parses cleanly and matches `application` (and `mask`, when given, as "07B0" or
+// "MV-07B0"), or returns `fallback` when the file is truncated, corrupt, unparseable, or disagrees on identity so the
+// batch runner falls back to ETS's export instead of refusing on broken local data. Non-refusal donor-model errors
+// (such as a missing or broken corpus collection) are rethrown so the caller stops loudly instead of falling back.
 export function precheckDonor(
   application: string,
   raw: string | Buffer,
@@ -516,11 +526,34 @@ export function precheckDonor(
   }
   const choice = chooseDonorFor(cfg, opts.units ?? SIM_UNITS);
   if ("refused" in choice) return { kind: "refused", why: choice.refused };
-  try { productIdentity(xml, cfg, { includePropertyHardwareType: false }); } catch (e) {
+  // declaredHardwareType() never throws, only runs when 0/78 has no LdCtrlCompareProp, and always emits a whole 6-byte
+  // value, so it can only cause an over() refusal when the donor answers 0/78 with a length other than 6; skip its
+  // second full XML parse otherwise while preserving exact refusal parity.
+  const donorHwLen = donorUnitModel(choice.donor).model.objects.get(0)?.get(PID_HARDWARE_TYPE)?.elements?.[0]?.length;
+  const spec = buildCatalogueUnitSpec(application, xml, choice.donor, choice.rule, {
+    skipPropertyHardwareType: donorHwLen === undefined || donorHwLen === 6,
+  });
+  try { buildCatalogueUnit(spec, cfg, true); } catch (e) {
     if (e instanceof Error && /^no (?:catalogue|product) unit:/.test(e.message)) return { kind: "refused", why: e.message };
     throw e;
   }
   return { kind: "donor", donor: choice.donor, rule: choice.rule };
+}
+
+function buildCatalogueUnitSpec(
+  application: string,
+  appXml: string,
+  donor: SimUnitSpec,
+  rule: string,
+  opts: { learned?: string[]; retiredRule?: boolean; skipPropertyHardwareType?: boolean; stampProgramId?: boolean } = {},
+): CatalogueUnitSpec {
+  return {
+    id: `${application}@${donor.id}`, name: `${application} (catalogue unit on ${donor.name})`, application, appXml,
+    interfaceIa: donor.interfaceIa, interfaceMaxApdu: donor.interfaceMaxApdu, donor, rule, learned: opts.learned ?? [],
+    ...(opts.retiredRule ? { retiredRule: true as const } : {}),
+    ...(opts.skipPropertyHardwareType ? { skipPropertyHardwareType: true as const } : {}),
+    ...(opts.stampProgramId ? { stampProgramId: true as const } : {}),
+  };
 }
 
 // The donor of `appXml` by the rule of its mask, among `units`.
@@ -579,13 +612,12 @@ export function catalogueUnitSpec(
   }
   if ("refused" in choice) return choice;
   const { donor, rule } = choice;
-  return {
-    id: `${application}@${donor.id}`, name: `${application} (catalogue unit on ${donor.name})`, application, appXml,
-    interfaceIa: donor.interfaceIa, interfaceMaxApdu: donor.interfaceMaxApdu, donor, rule, learned: opts.learned ?? [],
-    ...(retiredRule ? { retiredRule: true as const } : {}),
-    ...(opts.skipPropertyHardwareType ? { skipPropertyHardwareType: true as const } : {}),
-    ...(opts.stampProgramId ? { stampProgramId: true as const } : {}),
-  };
+  return buildCatalogueUnitSpec(application, appXml, donor, rule, {
+    learned: opts.learned,
+    retiredRule,
+    skipPropertyHardwareType: opts.skipPropertyHardwareType,
+    stampProgramId: opts.stampProgramId,
+  });
 }
 
 const hex = (b: Buffer) => b.toString("hex");
@@ -699,18 +731,28 @@ export interface CatalogueUnit {
 // The unit of `spec`, built: the donor's model with the identity over it (the identity loop's lines put in one after
 // the other, each checked against what the unit answered before it). Throws `no catalogue unit: ...`.
 export function catalogueUnit(spec: CatalogueUnitSpec): CatalogueUnit {
+  return buildCatalogueUnit(spec, parseAppConfig(spec.appXml), false);
+}
+
+function buildCatalogueUnit(spec: CatalogueUnitSpec, cfg: AppConfig, donorChecked: boolean): CatalogueUnit {
   const refuse = (why: string): never => { throw new Error(`no catalogue unit: ${why}`); };
   const appXml = spec.appXml;
-  const cfg = parseAppConfig(appXml);
   if (cfg.mask !== unitMask(spec.donor)) refuse(`the application is for ${cfg.mask}, the donor ${spec.donor.id} is ${unitMask(spec.donor)}`);
-  const retired = spec.retiredRule === true && (RETIRED_DONOR_RULES[cfg.mask as Mask] ?? []).includes(spec.rule);
-  if (!retired) {
-    const why = unfitFor(spec.donor, needs(cfg));
-    if (why) refuse(`the donor ${spec.donor.id} does not fit the rule: ${why}`);
+  if (!donorChecked) {
+    const retired = spec.retiredRule === true && (RETIRED_DONOR_RULES[cfg.mask as Mask] ?? []).includes(spec.rule);
+    if (!retired) {
+      const why = unfitFor(spec.donor, needs(cfg));
+      if (why) refuse(`the donor ${spec.donor.id} does not fit the rule: ${why}`);
+    }
   }
-  const donor = unitModel(spec.donor);
+  const donor = donorUnitModel(spec.donor);
   const compose = (identity: ProductUnit) => {
-    const objects = new Map([...donor.model.objects].map(([o, props]) => [o, new Map(props)]));
+    const objects: Objects = new Map(
+      [...donor.model.objects].map(([o, props]) => [
+        o,
+        new Map([...props].map(([pid, p]) => [pid, { ...p, elements: p.elements ? p.elements.map((e) => Buffer.from(e)) : p.elements }])),
+      ]),
+    );
     const properties = new Map<string, string>();
     for (const [key, v] of identity.properties) {
       const [o, pid] = keyParts(key);

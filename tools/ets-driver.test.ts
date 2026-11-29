@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { catalogueXml } from "./corpus.ts";
 import { corpusDescribe } from "./corpus-test.ts";
 import { BATCH_LOG, CATALOGUE_LIST_FORMAT, readResult, RESULT_FORMAT, rowDirOf, type RowKind, type RowResult } from "./ets-batch.ts";
 import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isDeleteProgressDialogText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
+import { catalogueUnit, catalogueUnitSpec, PRODUCT_STORE_TAGS } from "./sim-unit-catalogue.ts";
 import { tempDir } from "./test-temp.ts";
 
 test("a catalogue batch halves after a refusal and grows from the last size that loaded", () => {
@@ -662,5 +663,102 @@ corpusDescribe("offline donor pre-check for batch rows", () => {
     putVariant(malformedApp, '<LdCtrlCompareProp ObjIdx="0" PropId="78" StartElement="2" InlineData="1234" />');
     expect(await batchRowPrecheck(row(malformedApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
       .toMatchObject({ refused: expect.stringContaining("no product unit: LdCtrlCompareProp with malformed/missing inline data or element addressing") });
+  });
+
+  test("refuses catalogueUnit() donor-overlay failures offline (0/15 length mismatch, non-zero tail, masked unshown property) without touching ETS or mutating cached donors", async () => {
+    const store = tempDir("ets-precheck-catalogueunit-");
+    const baseApp = "M-0083_A-0137-20-7EB2";
+    const baseXml = catalogueXml(`${baseApp}.xml.gz`);
+    const shortOf = new Map([...PRODUCT_STORE_TAGS].map(([short, full]) => [full, short]));
+    const toProductStore = (xml: string) =>
+      `\uFEFF${xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<(\/?)([A-Za-z_][A-Za-z0-9_:-]*)(?=[\s/>])/g, (m, slash: string | undefined, tag: string | undefined) => {
+        if (!tag) return m;
+        const short = shortOf.get(tag);
+        return short ? `<${slash ?? ""}${short}` : m;
+      })}`;
+    const putVariant = (id: string, extraLoadStep: string, shorten = false) => {
+      const mfr = id.slice(0, 6);
+      mkdirSync(join(store, mfr, id), { recursive: true });
+      const xml = baseXml.replaceAll(baseApp, id).replace("</LoadProcedure>", `${extraLoadStep}</LoadProcedure>`);
+      writeFileSync(join(store, mfr, id, "A"), shorten ? toProductStore(xml) : xml);
+      return xml;
+    };
+    const catalogueUnitError = (id: string, xml: string): string => {
+      const spec = catalogueUnitSpec(id, xml);
+      if ("refused" in spec) throw new Error(`unexpected donor refusal: ${spec.refused}`);
+      try { catalogueUnit(spec); } catch (e) { return (e as Error).message; }
+      throw new Error(`expected catalogueUnit() to refuse ${id}`);
+    };
+
+    // 1. Shorter whole 0/15 compare (9 octets "BX-514-xx" vs donor's 10 octets, matching M-00A0_A-1036-10-68C0-O0107),
+    //    stored in shortened ETS ProductStore XML tag form.
+    const shortOrderApp = "M-00A0_A-1036-10-68C0-O0107";
+    const shortOrderXml = putVariant(shortOrderApp, '<LdCtrlCompareProp ObjIdx="0" PropId="15" InlineData="42582d3531342d7878" />', true);
+    const expectedShort = "no catalogue unit: 0/15: product: LdCtrlCompareProp 0/15 42582d3531342d7878 gives 9 octets 42582d3531342d7878, the donor answers 10; what the unit answers after them is not given";
+    expect(catalogueUnitError(shortOrderApp, shortOrderXml)).toBe(expectedShort);
+    expect(await batchRowPrecheck(row(shortOrderApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
+      .toEqual({ refused: expectedShort });
+
+    // End-to-end through runBatch/batchRow: writes sim-refused.txt and batch-result.json (offline: true) without calling ETS.
+    const batchOut = join(store, "batch-out");
+    const listFile = join(store, "list.json");
+    writeFileSync(listFile, JSON.stringify({
+      format: CATALOGUE_LIST_FORMAT,
+      rows: [{
+        application: shortOrderApp,
+        manufacturer: "M-00A0",
+        manufacturerName: "Test",
+        mask: "07B0",
+        version: "1.0",
+        name: "BX-514-xx",
+        orderNumber: "BX-514-xx",
+        orderNumbers: ["BX-514-xx"],
+        catalogueEntries: 1,
+      }],
+    }));
+    const exitCode = await runBatch(batchOptions([listFile, "--out", batchOut, "--product-store", store]), {
+      checkAwake: async () => {},
+      installSignals: false,
+    });
+    expect(exitCode).toBe(0);
+    const outRowDir = rowDirOf(batchOut, shortOrderApp);
+    expect(readdirSync(outRowDir).sort()).toEqual(["batch-result.json", "sim-refused.txt"]);
+    expect(readFileSync(join(outRowDir, "sim-refused.txt"), "utf8")).toBe(`${expectedShort}\n`);
+    expect(readResult(outRowDir)).toMatchObject({ kind: "sim-refused", why: expectedShort, offline: true });
+
+    // 2. Longer 0/15 compare with non-zero byte past donor's 10 octets is refused verbatim.
+    const longNonZeroApp = "M-0083_A-0137-20-FFE5";
+    const longNonZeroXml = putVariant(longNonZeroApp, '<LdCtrlCompareProp ObjIdx="0" PropId="15" InlineData="42582d3531342d78780001" />');
+    const expectedLong = "no catalogue unit: 0/15: product: LdCtrlCompareProp 0/15 42582d3531342d78780001 gives 11 octets 42582d3531342d78780001, past the donor's 10, and not zero there";
+    expect(catalogueUnitError(longNonZeroApp, longNonZeroXml)).toBe(expectedLong);
+    expect(await batchRowPrecheck(row(longNonZeroApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
+      .toEqual({ refused: expectedLong });
+
+    // 3. Masked compare on a property the donor never showed is refused verbatim.
+    const maskedUnshownApp = "M-0083_A-0137-20-FFE6";
+    const maskedUnshownXml = putVariant(maskedUnshownApp, '<LdCtrlCompareProp ObjIdx="0" PropId="200" InlineData="01" Mask="01" />');
+    const expectedMasked = "no catalogue unit: 0/200: product: LdCtrlCompareProp 0/200 01 mask 01 gives only the bits 01 of it, and donor gvs-amma never showed it";
+    expect(catalogueUnitError(maskedUnshownApp, maskedUnshownXml)).toBe(expectedMasked);
+    expect(await batchRowPrecheck(row(maskedUnshownApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
+      .toEqual({ refused: expectedMasked });
+
+    // 4. Longer 0/15 compare with zero tail past donor's 10 octets passes cleanly, and mutating a built
+    //    CatalogueUnit's objects cannot corrupt the cached donor model for subsequent rows.
+    const longZeroApp = "M-0083_A-0137-20-FFE7";
+    putVariant(longZeroApp, '<LdCtrlCompareProp ObjIdx="0" PropId="15" InlineData="42582d3531342d78780000" />');
+    expect(await batchRowPrecheck(row(longZeroApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
+      .toEqual({ proceed: true, donor: "gvs-amma" });
+
+    const cleanApp = "M-0083_A-0137-20-FFE8";
+    const cleanXml = putVariant(cleanApp, "");
+    const cleanSpec = catalogueUnitSpec(cleanApp, cleanXml);
+    if ("refused" in cleanSpec) throw new Error(cleanSpec.refused);
+    const built = catalogueUnit(cleanSpec);
+    const p15 = built.objects.get(0)!.get(15)!;
+    expect(p15.elements![0].toString("hex")).toBe("31414d4d415832324141");
+    p15.elements![0] = Buffer.alloc(9);
+    expect(await batchRowPrecheck(row(shortOrderApp, "07B0"), (m, a) => readProductStoreApp(m, a, store)))
+      .toEqual({ refused: expectedShort });
+    expect(catalogueUnit(cleanSpec).objects.get(0)!.get(15)!.elements![0].toString("hex")).toBe("31414d4d415832324141");
   });
 });
