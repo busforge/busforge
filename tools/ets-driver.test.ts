@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { catalogueXml } from "./corpus.ts";
 import { corpusDescribe } from "./corpus-test.ts";
 import { BATCH_LOG, CATALOGUE_LIST_FORMAT, readResult, RESULT_FORMAT, rowDirOf, type RowKind, type RowResult } from "./ets-batch.ts";
-import { batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isDeleteProgressDialogText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
+import { acquireBatchLock, BATCH_LOCK, BATCH_LOCK_RECLAIM, batchOptions, batchRowPrecheck, benchSimArgs, BOTTOM_BAR_LINE_11, bottomBarInsertIn, compatibilityRefusalWhy, editDistance, expanderOpen, isCatalogueProgress, isCompatibilityWarningText, isDeleteProgressDialogText, isLockedDeleteDialogText, LINE_11, narrowedCatalogueQuery, needsEtsRestart, nextBatchSize, notLoadedMark, oneRowSelected, parseForeignWindows, pcapOf, pickCatalogueRow, productStoreAppPath, propertiesTabIn, readProductStoreApp, releaseBatchLock, runBatch, selectedSamples, simRowFiles, simStartScript, waitDialogButton, writtenRowKind } from "./ets-driver.ts";
 import { catalogueUnit, catalogueUnitSpec, PRODUCT_STORE_TAGS } from "./sim-unit-catalogue.ts";
 import { tempDir } from "./test-temp.ts";
 
@@ -580,6 +581,432 @@ test("runBatch pauses with exit code 3 on a driver-failed cascade, records the r
   expect(readResult(rowDirOf(outAny, apps[4]))?.paused).toBe(expectedPauseAny);
   expect(readResult(rowDirOf(outAny, apps[5]))).toBeNull();
   expect(readFileSync(join(outAny, BATCH_LOG), "utf8")).toContain(`paused at row 5/6 ${apps[4]} (cascade): ${expectedPauseAny}`);
+});
+
+// Awaits a rejection cleanly under oxlint's typescript/await-thenable rule (bun-types' rejects.toThrow is not typed as PromiseLike).
+const rejectMessage = (p: Promise<unknown>): Promise<string> =>
+  p.then(
+    () => { throw new Error("expected promise to reject"); },
+    (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  );
+
+const LOCK_TEST_APP = "M-0001_A-0001-11-AAAA";
+
+function writeSingleRowList(dir: string, application = LOCK_TEST_APP): string {
+  const listFile = join(dir, "list.json");
+  writeFileSync(listFile, JSON.stringify({
+    format: CATALOGUE_LIST_FORMAT,
+    rows: [{
+      application,
+      manufacturer: application.slice(0, 6),
+      manufacturerName: "Test",
+      mask: "07B0",
+      version: "1.1",
+      name: application,
+      orderNumber: "ON-1",
+      orderNumbers: ["ON-1"],
+      catalogueEntries: 1,
+    }],
+  }));
+  return listFile;
+}
+
+function completedBatchResult(out: string, application = LOCK_TEST_APP): RowResult {
+  mkdirSync(rowDirOf(out, application), { recursive: true });
+  return {
+    format: RESULT_FORMAT,
+    application,
+    manufacturer: application.slice(0, 6),
+    mask: "07B0",
+    orderNumber: "ON-1",
+    kind: "completed",
+    minutes: 0.1,
+    startedAt: "2026-11-29T12:00:00.000Z",
+    endedAt: "2026-11-29T12:00:06.000Z",
+    attempts: [{ kind: "completed", minutes: 0.1 }],
+  };
+}
+
+test("runBatch acquires and releases .batch.lock on normal completion, pause, and thrown error", async () => {
+  const root = tempDir("ets-batch-lock-lifecycle-");
+  const listFile = writeSingleRowList(root);
+
+  // 1. Normal completion (return 0): lock exists during checkAwake and runOne, removed afterwards.
+  const outOk = join(root, "ok");
+  const lockOk = join(outOk, BATCH_LOCK);
+  let seenDuringAwake = false;
+  let seenDuringRow: { pid?: number; token?: string; startedAt?: string } | null = null;
+  const codeOk = await runBatch(batchOptions([listFile, "--out", outOk]), {
+    installSignals: false,
+    checkAwake: async () => { seenDuringAwake = existsSync(lockOk); },
+    runOne: async () => {
+      seenDuringRow = JSON.parse(readFileSync(lockOk, "utf8")) as { pid?: number; token?: string; startedAt?: string };
+      return completedBatchResult(outOk);
+    },
+  });
+  expect(codeOk).toBe(0);
+  expect(seenDuringAwake).toBe(true);
+  expect(seenDuringRow).toMatchObject({ pid: process.pid, token: expect.any(String), startedAt: expect.any(String) });
+  expect(existsSync(lockOk)).toBe(false);
+
+  // 2. Pause exit (return 3): lock removed afterwards.
+  const outPause = join(root, "pause");
+  const lockPause = join(outPause, BATCH_LOCK);
+  let lockSeenOnPause = false;
+  const codePause = await runBatch(batchOptions([listFile, "--out", outPause]), {
+    installSignals: false,
+    checkAwake: async () => {},
+    runOne: async () => {
+      lockSeenOnPause = existsSync(lockPause);
+      return { pause: { kind: "pause", reason: "host", why: "ssh timeout" } };
+    },
+  });
+  expect(codePause).toBe(3);
+  expect(lockSeenOnPause).toBe(true);
+  expect(existsSync(lockPause)).toBe(false);
+
+  // 3. Thrown error inside runOne: lock removed afterwards.
+  const outErr = join(root, "err");
+  const lockErr = join(outErr, BATCH_LOCK);
+  expect(await rejectMessage(runBatch(batchOptions([listFile, "--out", outErr]), {
+    installSignals: false,
+    checkAwake: async () => {},
+    runOne: async () => {
+      expect(existsSync(lockErr)).toBe(true);
+      throw new Error("boom in row");
+    },
+  }))).toContain("boom in row");
+  expect(existsSync(lockErr)).toBe(false);
+
+  // 4. Thrown error inside checkAwake (before batch.log starts): lock removed afterwards and batch.log untouched.
+  const outAwakeErr = join(root, "awake-err");
+  const lockAwakeErr = join(outAwakeErr, BATCH_LOCK);
+  expect(await rejectMessage(runBatch(batchOptions([listFile, "--out", outAwakeErr]), {
+    installSignals: false,
+    checkAwake: async () => {
+      expect(existsSync(lockAwakeErr)).toBe(true);
+      throw new Error("switch.x390_wach is off");
+    },
+    runOne: async () => { throw new Error("should not run"); },
+  }))).toContain("switch.x390_wach is off");
+  expect(existsSync(lockAwakeErr)).toBe(false);
+  expect(existsSync(join(outAwakeErr, BATCH_LOG))).toBe(false);
+});
+
+test("runBatch refuses a live .batch.lock without calling checkAwake or runOne, and recovers cleanly from a stale lock", async () => {
+  const root = tempDir("ets-batch-lock-contention-");
+  const listFile = writeSingleRowList(root);
+
+  // 1. Existing live lockfile refuses immediately before checkAwake / runOne / batch.log, leaves lockfile intact, and
+  //    removes signal listeners installed before lock acquisition.
+  const outLive = join(root, "live");
+  mkdirSync(outLive, { recursive: true });
+  const liveLockPath = join(outLive, BATCH_LOCK);
+  const liveLockBody = `${JSON.stringify({ pid: 424242, token: "live-owner", startedAt: "2026-11-29T16:45:00.000Z" })}\n`;
+  writeFileSync(liveLockPath, liveLockBody);
+  const beforeSigint = process.listeners("SIGINT").length;
+  const beforeSigterm = process.listeners("SIGTERM").length;
+  let awakeCalls = 0;
+  let rowCalls = 0;
+  expect(await rejectMessage(runBatch(batchOptions([listFile, "--out", outLive]), {
+    installSignals: true,
+    isPidAlive: (pid) => pid === 424242,
+    checkAwake: async () => { awakeCalls++; },
+    runOne: async () => { rowCalls++; return completedBatchResult(outLive); },
+  }))).toContain(`locked by live PID 424242 (${liveLockPath}, started 2026-11-29T16:45:00.000Z)`);
+  expect([awakeCalls, rowCalls]).toEqual([0, 0]);
+  expect([process.listeners("SIGINT").length, process.listeners("SIGTERM").length]).toEqual([beforeSigint, beforeSigterm]);
+  expect(existsSync(join(outLive, BATCH_LOG))).toBe(false);
+  expect(readFileSync(liveLockPath, "utf8")).toBe(liveLockBody);
+
+  // 2. Concurrent second runBatch() while first is mid-row is refused and does not disturb the first run's lock.
+  const outConcurrent = join(root, "concurrent");
+  const concurrentLockPath = join(outConcurrent, BATCH_LOCK);
+  let secondAwakeCalls = 0;
+  let secondRowCalls = 0;
+  let holderToken = "";
+  const firstCode = await runBatch(batchOptions([listFile, "--out", outConcurrent]), {
+    installSignals: false,
+    checkAwake: async () => {},
+    runOne: async () => {
+      const held = JSON.parse(readFileSync(concurrentLockPath, "utf8")) as { pid: number; token: string };
+      holderToken = held.token;
+      expect(await rejectMessage(runBatch(batchOptions([listFile, "--out", outConcurrent]), {
+        installSignals: false,
+        checkAwake: async () => { secondAwakeCalls++; },
+        runOne: async () => { secondRowCalls++; return completedBatchResult(outConcurrent); },
+      }))).toContain(`locked by live PID ${process.pid} (${concurrentLockPath}`);
+      // First run's lock is still intact with the same token.
+      expect((JSON.parse(readFileSync(concurrentLockPath, "utf8")) as { token: string }).token).toBe(holderToken);
+      return completedBatchResult(outConcurrent);
+    },
+  });
+  expect(firstCode).toBe(0);
+  expect([secondAwakeCalls, secondRowCalls]).toEqual([0, 0]);
+  expect(existsSync(concurrentLockPath)).toBe(false);
+
+  // 3. Stale lockfile (dead PID) is replaced and cleaned up cleanly after the batch completes.
+  const outStale = join(root, "stale");
+  mkdirSync(outStale, { recursive: true });
+  const staleLockPath = join(outStale, BATCH_LOCK);
+  writeFileSync(staleLockPath, `${JSON.stringify({ pid: 999999, token: "dead-owner", startedAt: "2026-11-29T10:00:00.000Z" })}\n`);
+  let replacedMeta: { pid?: number; token?: string } | null = null;
+  const staleCode = await runBatch(batchOptions([listFile, "--out", outStale]), {
+    installSignals: false,
+    isPidAlive: (pid) => pid === process.pid,
+    checkAwake: async () => {},
+    runOne: async () => {
+      replacedMeta = JSON.parse(readFileSync(staleLockPath, "utf8")) as { pid?: number; token?: string };
+      return completedBatchResult(outStale);
+    },
+  });
+  expect(staleCode).toBe(0);
+  expect(replacedMeta).toMatchObject({ pid: process.pid });
+  expect(replacedMeta!.token).not.toBe("dead-owner");
+  expect(existsSync(staleLockPath)).toBe(false);
+  expect(readdirSync(outStale).filter((f) => f.startsWith(BATCH_LOCK))).toEqual([]);
+});
+
+test("acquireBatchLock handles reclaim-guard contention, partial-write races, unreadable locks, and ownership-checked release", async () => {
+  const root = tempDir("ets-batch-lock-races-");
+
+  // 1. Live reclaim-guard contention: contender waits without deleting the live guard, then refuses once the winner finishes.
+  const outReclaimLive = join(root, "reclaim-live");
+  mkdirSync(outReclaimLive, { recursive: true });
+  const liveLock = join(outReclaimLive, BATCH_LOCK);
+  const liveReclaim = join(outReclaimLive, BATCH_LOCK_RECLAIM);
+  writeFileSync(liveLock, `${JSON.stringify({ pid: 11111, token: "stale", startedAt: "2026-11-29T00:00:00.000Z" })}\n`);
+  const guardBody = `${JSON.stringify({ pid: 22222, token: "reclaimer", startedAt: "2026-11-29T16:45:00.000Z" })}\n`;
+  writeFileSync(liveReclaim, guardBody);
+  let reclaimWaits = 0;
+  expect(await rejectMessage(acquireBatchLock(outReclaimLive, {
+    pid: 33333,
+    token: "contender",
+    isPidAlive: (p) => p === 22222 || p === 33333,
+    maxAttempts: 4,
+    retryDelayMs: 1,
+    wait: async () => {
+      reclaimWaits++;
+      expect(readFileSync(liveReclaim, "utf8")).toBe(guardBody);
+      writeFileSync(liveLock, `${JSON.stringify({ pid: 22222, token: "winner", startedAt: "2026-11-29T16:45:01.000Z" })}\n`);
+      unlinkSync(liveReclaim);
+    },
+  }))).toContain(`locked by live PID 22222 (${liveLock}`);
+  expect(reclaimWaits).toBe(1);
+  expect(JSON.parse(readFileSync(liveLock, "utf8"))).toMatchObject({ pid: 22222, token: "winner" });
+
+  // 2. Wedged reclaim guard (persists across all attempts): refuses loudly naming the guard without deleting it.
+  const outReclaimStuck = join(root, "reclaim-stuck");
+  mkdirSync(outReclaimStuck, { recursive: true });
+  const stuckLock = join(outReclaimStuck, BATCH_LOCK);
+  const stuckReclaim = join(outReclaimStuck, BATCH_LOCK_RECLAIM);
+  writeFileSync(stuckLock, `${JSON.stringify({ pid: 11111, token: "stale", startedAt: "2026-11-29T00:00:00.000Z" })}\n`);
+  writeFileSync(stuckReclaim, "");
+  let stuckWaits = 0;
+  expect(await rejectMessage(acquireBatchLock(outReclaimStuck, {
+    pid: 33333,
+    token: "contender",
+    isPidAlive: (p) => p === 33333,
+    maxAttempts: 3,
+    retryDelayMs: 1,
+    wait: async () => { stuckWaits++; },
+  }))).toContain(`batch lock reclaim guard ${stuckReclaim} after 3 attempts; verify no batch is running and remove it manually`);
+  expect(stuckWaits).toBe(2);
+  expect(existsSync(stuckReclaim)).toBe(true);
+  expect(existsSync(stuckLock)).toBe(true);
+
+  // 3. True multi-process stale-lock race: two Bun processes contend simultaneously via a GO barrier; the winner holds
+  //    the lock until the parent observes the loser's refusal and closes stdin (no timing window).
+  const outMulti = join(root, "multi-proc");
+  mkdirSync(outMulti, { recursive: true });
+  writeFileSync(join(outMulti, BATCH_LOCK), `${JSON.stringify({ pid: 99999999, token: "stale", startedAt: "2026-11-29T00:00:00.000Z" })}\n`);
+  const driverPath = join(import.meta.dir, "ets-driver.ts");
+  const script = `
+import { createInterface } from "node:readline";
+import { acquireBatchLock } from ${JSON.stringify(driverPath)};
+const rl = createInterface({ input: process.stdin });
+const lines = rl[Symbol.asyncIterator]();
+console.log("READY");
+await lines.next();
+try {
+  const lock = await acquireBatchLock(${JSON.stringify(outMulti)});
+  console.log("WON " + process.pid);
+  await lines.next();
+  lock.release();
+} catch (e) {
+  console.log("REFUSED " + (e instanceof Error ? e.message : String(e)));
+  process.exit(1);
+} finally {
+  rl.close();
+}
+`;
+  const spawnContender = () => {
+    const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    let settledReady = false;
+    let resolveEvent!: (kind: "won" | "done") => void;
+    let resolvedEvent = false;
+    const ready = new Promise<void>((res, rej) => { resolveReady = res; rejectReady = rej; });
+    const event = new Promise<"won" | "done">((r) => { resolveEvent = r; });
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      if (!settledReady && stdout.includes("READY\n")) { settledReady = true; resolveReady(); }
+      if (!resolvedEvent && /WON \d+\n/.test(stdout)) { resolvedEvent = true; resolveEvent("won"); }
+    });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    child.on("error", (err) => {
+      if (!settledReady) { settledReady = true; rejectReady(err); }
+    });
+    const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      child.on("close", (code) => {
+        if (!settledReady) {
+          settledReady = true;
+          rejectReady(new Error(`contender exited before READY (code ${code}): ${stderr || stdout}`));
+        }
+        if (!resolvedEvent) { resolvedEvent = true; resolveEvent("done"); }
+        resolve({ code, stdout, stderr });
+      });
+    });
+    return { child, ready, event, done };
+  };
+  const [p1, p2] = [spawnContender(), spawnContender()];
+  try {
+    await Promise.all([p1.ready, p2.ready]);
+    p1.child.stdin.write("GO\n");
+    p2.child.stdin.write("GO\n");
+    const [e1, e2] = await Promise.all([p1.event, p2.event]);
+    expect([e1, e2].sort()).toEqual(["done", "won"]);
+    // Release the winner only after the loser has already exited with refusal.
+    const winnerProc = e1 === "won" ? p1 : p2;
+    winnerProc.child.stdin.end("RELEASE\n");
+    const results = await Promise.all([p1.done, p2.done]);
+    const won = results.filter((r) => r.code === 0);
+    const refused = results.filter((r) => r.code === 1);
+    expect(won.length).toBe(1);
+    expect(refused.length).toBe(1);
+    const winnerPid = won[0].stdout.match(/WON (\d+)/)?.[1];
+    expect(winnerPid).toBeTruthy();
+    expect(refused[0].stdout).toContain(`locked by live PID ${winnerPid}`);
+    expect(readdirSync(outMulti).filter((f) => f.startsWith(BATCH_LOCK))).toEqual([]);
+  } finally {
+    p1.child.kill("SIGKILL");
+    p2.child.kill("SIGKILL");
+  }
+
+  // 4. Empty/partial lockfile populated mid-retry by a live winner: contender waits, sees live PID, and does not delete it.
+  const outPartial = join(root, "partial");
+  mkdirSync(outPartial, { recursive: true });
+  const partialLockPath = join(outPartial, BATCH_LOCK);
+  writeFileSync(partialLockPath, "");
+  let waitCount = 0;
+  expect(await rejectMessage(acquireBatchLock(outPartial, {
+    pid: 44444,
+    token: "contender",
+    isPidAlive: (p) => p === 55555,
+    maxAttempts: 4,
+    retryDelayMs: 1,
+    wait: async () => {
+      waitCount++;
+      if (waitCount === 2) {
+        writeFileSync(partialLockPath, `${JSON.stringify({ pid: 55555, token: "winner", startedAt: "2026-11-29T16:45:00.000Z" })}\n`);
+      }
+    },
+  }))).toContain(`locked by live PID 55555 (${partialLockPath}`);
+  expect(waitCount).toBe(2);
+  expect(JSON.parse(readFileSync(partialLockPath, "utf8"))).toMatchObject({ pid: 55555, token: "winner" });
+
+  // 5. Permanently unreadable lockfile refuses loudly after bounded retries without deleting the file.
+  const outCorrupt = join(root, "corrupt");
+  mkdirSync(outCorrupt, { recursive: true });
+  const corruptLockPath = join(outCorrupt, BATCH_LOCK);
+  writeFileSync(corruptLockPath, "{truncated");
+  let corruptWaits = 0;
+  expect(await rejectMessage(acquireBatchLock(outCorrupt, {
+    maxAttempts: 3,
+    retryDelayMs: 1,
+    wait: async () => { corruptWaits++; },
+  }))).toContain(`lock ${corruptLockPath} exists but contains unreadable metadata`);
+  expect(corruptWaits).toBe(2);
+  expect(readFileSync(corruptLockPath, "utf8")).toBe("{truncated");
+
+  // 6. Fast-path swap race: if the previous owner exits and a newcomer replaces .batch.lock between re-read and
+  //    isPidAlive(), the reclaimer must not unlink the newcomer's lock and instead refuses with the newcomer's PID.
+  const outSwap = join(root, "swap-race");
+  mkdirSync(outSwap, { recursive: true });
+  const swapLockPath = join(outSwap, BATCH_LOCK);
+  writeFileSync(swapLockPath, `${JSON.stringify({ pid: 11111, token: "exiting-owner", startedAt: "2026-11-29T16:40:00.000Z" })}\n`);
+  const newcomerBody = `${JSON.stringify({ pid: 22222, token: "newcomer", startedAt: "2026-11-29T16:45:00.000Z" })}\n`;
+  let deadChecks = 0;
+  expect(await rejectMessage(acquireBatchLock(outSwap, {
+    pid: 44444,
+    token: "reclaimer",
+    isPidAlive: (p) => {
+      if (p === 11111) {
+        deadChecks++;
+        if (deadChecks === 2) writeFileSync(swapLockPath, newcomerBody);
+        return false;
+      }
+      return p === 22222;
+    },
+    retryDelayMs: 1,
+  }))).toContain(`locked by live PID 22222 (${swapLockPath}`);
+  expect(deadChecks).toBe(2);
+  expect(readFileSync(swapLockPath, "utf8")).toBe(newcomerBody);
+  expect(existsSync(join(outSwap, BATCH_LOCK_RECLAIM))).toBe(false);
+
+  // 7. Ownership check on release: never deletes a lockfile replaced by a different token or PID, and ignores ENOENT.
+  const outOwn = join(root, "ownership");
+  mkdirSync(outOwn, { recursive: true });
+  const lockA = await acquireBatchLock(outOwn, { pid: 77777, token: "token-a" });
+  const foreignBody = `${JSON.stringify({ pid: 77777, token: "token-b", startedAt: "2026-11-29T17:00:00.000Z" })}\n`;
+  writeFileSync(lockA.path, foreignBody);
+  expect(releaseBatchLock(lockA.path, { pid: 77777, token: "token-a" })).toBe(false);
+  expect(lockA.release()).toBe(false);
+  expect(readFileSync(lockA.path, "utf8")).toBe(foreignBody);
+  expect(releaseBatchLock(lockA.path, { pid: 88888, token: "token-b" })).toBe(false);
+  expect(readFileSync(lockA.path, "utf8")).toBe(foreignBody);
+  expect(releaseBatchLock(lockA.path, { pid: 77777, token: "token-b" })).toBe(true);
+  expect(existsSync(lockA.path)).toBe(false);
+  expect(releaseBatchLock(lockA.path, { pid: 77777, token: "token-b" })).toBe(false);
+});
+
+test("runBatch signal handler releases .batch.lock before exiting on SIGTERM and SIGINT", async () => {
+  const root = tempDir("ets-batch-lock-signal-");
+  const listFile = writeSingleRowList(root);
+
+  for (const [sig, expectedCode] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+    const out = join(root, sig.toLowerCase());
+    const lockPath = join(out, BATCH_LOCK);
+    const beforeListeners = process.listeners(sig).length;
+    const exits: { code: number; lockPresentAtExit: boolean }[] = [];
+
+    const returnCode = await runBatch(batchOptions([listFile, "--out", out]), {
+      installSignals: true,
+      checkAwake: async () => {},
+      exit: (code) => {
+        exits.push({ code, lockPresentAtExit: existsSync(lockPath) });
+      },
+      runOne: async () => {
+        expect(existsSync(lockPath)).toBe(true);
+        const listeners = process.listeners(sig);
+        expect(listeners.length).toBe(beforeListeners + 1);
+        const handler = listeners[listeners.length - 1] as () => void;
+        handler();
+        // A second signal while shutting down is ignored (no duplicate exit).
+        handler();
+        return { pause: { kind: "pause", reason: "host", why: "ignored because stopping" } };
+      },
+    });
+
+    expect(returnCode).toBe(1);
+    expect(exits).toEqual([{ code: expectedCode, lockPresentAtExit: false }]);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(process.listeners(sig).length).toBe(beforeListeners);
+    expect(readFileSync(join(out, BATCH_LOG), "utf8")).toContain(`stopped by ${sig} at row 1/1 ${LOCK_TEST_APP}`);
+  }
 });
 
 corpusDescribe("offline donor pre-check for batch rows", () => {

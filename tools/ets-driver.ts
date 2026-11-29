@@ -60,9 +60,11 @@
 // checks) against the application's XML in ETS's local ProductStore (read-only over ssh from the bench host, or from
 // --product-store <dir>, disabled with --no-precheck); a donor, product-unit or catalogue-unit refusal writes
 // sim-refused.txt and batch-result.json directly without touching ETS, while a missing, unreadable or malformed
-// ProductStore file falls back to the normal ETS export path. Before it starts, the bench host must be kept awake:
-// Home Assistant's switch.x390_wach on (HA_TOKEN; the host sleeps in the evening without it). Before each row ETS is
-// up and in its layout (its project open, no dialog).
+// ProductStore file falls back to the normal ETS export path. An exclusive PID lockfile (<out>/.batch.lock) guards
+// each output directory so two batch runs cannot run against the same <out> directory concurrently (stale locks whose
+// PID is gone are replaced; active locks refuse before touching Home Assistant, batch.log, or x390). Before it starts,
+// the bench host must be kept awake: Home Assistant's switch.x390_wach on (HA_TOKEN; the host sleeps in the evening
+// without it). Before each row ETS is up and in its layout (its project open, no dialog).
 // A failure of a row is classified (classifyFailure): ETS gone, one of its internal errors, a locked-device delete
 // refusal or a lingering non-ETS window restarts ETS and runs the row once more; an unknown dialog (WPF modal or native
 // Win32/Wine popup) ends the row driver-failed with its screenshot and closes the dialog (or restarts ETS, always when
@@ -83,7 +85,8 @@
 // --sim-override gives the simulator a wrong identity (tools/sim-unit-serve.ts --override), which ETS refuses with
 // the properties it required in ETS6.log; rerun-identity reads them (tools/sim-unit-product.ts).
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { iaToNum, numToIa } from "../packages/knx/src/index.ts";
@@ -95,6 +98,7 @@ import { appendLog, BATCH_LOG, batchRows, CATALOGUE_LIST_FORMAT, classifyFailure
 import type { CatalogueList, Row as ListRow } from "./ets-catalogue.ts";
 import { reduceProjectExport } from "./ets-export-reduce.ts";
 import { ETS_TASK_FAILED, etsOutcome, refusalsAfterRestart, ROW_FILES, ROW_FORMAT, runState, simRefusals, type EtsOutcome, type RowConfiguration, type RowSpec } from "./ets-sweep.ts";
+import { PROC, signalZero } from "./process-state.ts";
 import { catalogueUnit, catalogueUnitFrom, catalogueUnitRecord, learnIdentity, precheckDonor, type CatalogueUnitSpec } from "./sim-unit-catalogue.ts";
 import { productUnit, rerunIdentity } from "./sim-unit-product.ts";
 import { newSimUnit, SIM_UNITS, simUnitSpec, type SimUnitSpec } from "./sim-units.ts";
@@ -2507,12 +2511,238 @@ export function writtenRowKind(outcome: { kind: "completed" } | { kind: "ets-fai
   return why ? { kind: outcome.kind, why } : { kind: outcome.kind };
 }
 
+export const BATCH_LOCK = ".batch.lock";
+export const BATCH_LOCK_RECLAIM = ".batch.lock.reclaim";
+const BATCH_LOCK_MAX_ATTEMPTS = 10;
+const BATCH_LOCK_RETRY_MS = 50;
+
+export interface BatchLockMeta {
+  pid: number;
+  token: string;
+  startedAt: string;
+}
+
+export interface BatchLock {
+  path: string;
+  meta: BatchLockMeta;
+  release: () => boolean;
+}
+
+export interface BatchLockOptions {
+  pid?: number;
+  token?: string;
+  startedAt?: string;
+  isPidAlive?: (pid: number) => boolean;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  wait?: (ms: number) => Promise<void>;
+}
+
+interface ParsedBatchLock {
+  pid: number;
+  token?: string;
+  startedAt?: string;
+}
+
+// Check whether a positive PID is still alive: signalZero(pid) treats EPERM as alive and ESRCH as dead. On Linux, only
+// a confirmed zombie state ("Z") read from /proc/<pid>/stat overrides kill(pid, 0); unreadable or hidden /proc entries
+// (e.g. hidepid=2 for non-dumpable or foreign-UID processes) stay alive.
+const defaultIsPidAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!signalZero(pid)) return false;
+  if (!PROC) return true;
+  try {
+    const stat = readIfExists(`/proc/${pid}/stat`);
+    if (stat === null) return true;
+    const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    return state !== "Z";
+  } catch {
+    return true;
+  }
+};
+
+function readIfExists(filePath: string): string | null {
+  try {
+    return readFileSync(filePath, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
+  }
+}
+
+function parseBatchLock(raw: string): ParsedBatchLock | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const { pid, token, startedAt } = parsed as Record<string, unknown>;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+    if (token !== undefined && typeof token !== "string") return null;
+    if (startedAt !== undefined && typeof startedAt !== "string") return null;
+    return { pid, ...(token !== undefined ? { token } : {}), ...(startedAt !== undefined ? { startedAt } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+const liveLockError = (lockPath: string, owner: ParsedBatchLock) =>
+  `batch output directory is locked by live PID ${owner.pid} (${lockPath}${owner.startedAt ? `, started ${owner.startedAt}` : ""}); stop that process or remove the lockfile manually if the PID was reused after a crash`;
+
+const unreadableLockError = (lockPath: string) =>
+  `batch output directory lock ${lockPath} exists but contains unreadable metadata; remove it manually if no batch is running`;
+
+function tryCreateExclusive(filePath: string, payload: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(filePath, "wx");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
+  }
+  let wrote = false;
+  try {
+    writeFileSync(fd, payload, "utf8");
+    wrote = true;
+  } finally {
+    try { closeSync(fd); } catch (e) { console.error(`close ${filePath}: ${e instanceof Error ? e.message : String(e)}`); }
+    if (!wrote) {
+      try { unlinkSync(filePath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(`unlink ${filePath}: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+  }
+  return true;
+}
+
+// Release a batch lockfile only when its on-disk PID and token still match `owner`, ignoring ENOENT.
+export function releaseBatchLock(lockPath: string, owner: Pick<BatchLockMeta, "pid" | "token">): boolean {
+  const raw = readIfExists(lockPath);
+  if (raw === null) return false;
+  const current = parseBatchLock(raw);
+  if (!current || current.pid !== owner.pid || current.token !== owner.token) return false;
+  try {
+    unlinkSync(lockPath);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw e;
+  }
+}
+
+// Acquire an exclusive PID lockfile at `<out>/.batch.lock` via atomic O_CREAT|O_EXCL (`wx`). Live locks refuse
+// immediately; stale locks (dead PID) are reclaimed under a short-lived `.batch.lock.reclaim` guard (only unlinked by
+// its own creator) so concurrent contenders never unlink a live winner's lock; empty/partial files are retried briefly
+// rather than deleted.
+export async function acquireBatchLock(out: string, opts: BatchLockOptions = {}): Promise<BatchLock> {
+  const lockPath = join(out, BATCH_LOCK);
+  const reclaimPath = join(out, BATCH_LOCK_RECLAIM);
+  const meta: BatchLockMeta = {
+    pid: opts.pid ?? process.pid,
+    token: opts.token ?? randomUUID(),
+    startedAt: opts.startedAt ?? new Date().toISOString(),
+  };
+  const payload = `${JSON.stringify(meta)}\n`;
+  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? BATCH_LOCK_MAX_ATTEMPTS);
+  const retryDelayMs = opts.retryDelayMs ?? BATCH_LOCK_RETRY_MS;
+  const wait = opts.wait ?? sleep;
+  const makeHandle = (): BatchLock => {
+    let released = false;
+    return {
+      path: lockPath,
+      meta,
+      release: () => {
+        if (released) return false;
+        const removed = releaseBatchLock(lockPath, meta);
+        released = true;
+        return removed;
+      },
+    };
+  };
+
+  let blockedByReclaim = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    blockedByReclaim = false;
+    if (tryCreateExclusive(lockPath, payload)) return makeHandle();
+
+    const raw = readIfExists(lockPath);
+    if (raw === null) continue;
+
+    const existing = parseBatchLock(raw);
+    if (!existing) {
+      // Another process may have just created the file with wx and not finished writing yet; wait and retry.
+      if (attempt + 1 < maxAttempts) {
+        await wait(retryDelayMs);
+        continue;
+      }
+      throw new Error(unreadableLockError(lockPath));
+    }
+
+    if (isPidAlive(existing.pid)) throw new Error(liveLockError(lockPath, existing));
+
+    // Stale lock (PID is gone): serialize stale-file removal under a short-lived reclaim guard that only its creator
+    // unlinks, so two contenders seeing the same stale lock can never unlink a fresh winner's lockfile.
+    if (tryCreateExclusive(reclaimPath, payload)) {
+      let outcome: "acquired" | "retry" | "wait" | { error: string } = "retry";
+      let reclaimReleaseErr: Error | null = null;
+      try {
+        const recheckRaw = readIfExists(lockPath);
+        if (recheckRaw !== null) {
+          const recheck = parseBatchLock(recheckRaw);
+          if (!recheck) {
+            outcome = "wait";
+          } else if (isPidAlive(recheck.pid)) {
+            outcome = { error: liveLockError(lockPath, recheck) };
+          } else if (readIfExists(lockPath) === recheckRaw) {
+            // Re-confirmed after !isPidAlive(recheck.pid): recheck.pid was already dead before this second read, so
+            // neither that dead owner nor any fast-path newcomer (whose token differs) can own lockPath now.
+            try {
+              unlinkSync(lockPath);
+            } catch (e) {
+              if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+            }
+            if (tryCreateExclusive(lockPath, payload)) outcome = "acquired";
+          }
+        } else if (tryCreateExclusive(lockPath, payload)) {
+          outcome = "acquired";
+        }
+      } finally {
+        try {
+          releaseBatchLock(reclaimPath, meta);
+        } catch (e) {
+          reclaimReleaseErr = e instanceof Error ? e : new Error(String(e));
+          if (outcome === "acquired") {
+            try { releaseBatchLock(lockPath, meta); } catch (r) { console.error(`rollback ${lockPath}: ${r instanceof Error ? r.message : String(r)}`); }
+          }
+        }
+      }
+      if (reclaimReleaseErr !== null) throw reclaimReleaseErr;
+      if (outcome === "acquired") return makeHandle();
+      if (typeof outcome === "object") throw new Error(outcome.error);
+      if (outcome === "wait") {
+        if (attempt + 1 < maxAttempts) {
+          await wait(retryDelayMs);
+          continue;
+        }
+        throw new Error(unreadableLockError(lockPath));
+      }
+      continue;
+    }
+
+    blockedByReclaim = true;
+    if (attempt + 1 < maxAttempts) await wait(retryDelayMs);
+  }
+  if (blockedByReclaim) {
+    throw new Error(`could not acquire batch lock reclaim guard ${reclaimPath} after ${maxAttempts} attempts; verify no batch is running and remove it manually`);
+  }
+  throw new Error(`could not acquire batch output directory lock ${lockPath} after ${maxAttempts} attempts`);
+}
+
 export async function runBatch(
   b: BatchOptions,
   deps: {
     checkAwake?: () => Promise<void>;
     runOne?: typeof batchRow;
     installSignals?: boolean;
+    isPidAlive?: (pid: number) => boolean;
+    exit?: (code: number) => void;
   } = {},
 ): Promise<number> {
   const list = JSON.parse(readFileSync(b.list, "utf8")) as CatalogueList;
@@ -2521,23 +2751,33 @@ export async function runBatch(
   const rows = batchRows(list, { only: b.only, from: b.from, count: b.count });
   for (const a of b.rerun) if (!rows.some((r) => r.application === a)) throw new Error(`--rerun ${a} is no row of the batch`);
   mkdirSync(b.out, { recursive: true });
-  await (deps.checkAwake ?? hostKeptAwake)();
-  const plan = planBatch(b.out, rows, { kinds: b.rerunFailed ? ["driver-failed"] : [], applications: b.rerun });
-  // A failure on purpose needs a row that runs.
-  for (const a of [b.injectKill, b.injectDialog]) if (a !== undefined && !plan.run.some((r) => r.application === a)) throw new Error(`${a} is no row this batch runs (not in it, or it has a result)`);
   const say = (text: string) => { appendLog(b.out, text); console.error(text); };
-  say(`batch of ${rows.length} rows of ${b.list}: ${plan.finished.length} with a result, ${plan.run.length} to run`);
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+  let lock: BatchLock | null = null;
+  const releaseLock = () => {
+    if (!lock) return;
+    try { lock.release(); } catch (e) { console.error(`release ${lock.path}: ${e instanceof Error ? e.message : String(e)}`); }
+  };
   let at = { n: 0, application: "", t0: Date.now() };
-  const heartbeat = setInterval(() => say(heartbeatLine(at.n, rows.length, at.application, currentStep, (Date.now() - at.t0) / 60_000)), HEARTBEAT_MS);
-  // A batch stopped by a signal stops its simulator and writes no result after it; the row it ran runs again on resume.
-  let stopping: string | null = null;
+  let started = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  // A batch stopped by a signal stops its simulator, releases the lockfile and writes no result after it; the row it
+  // ran runs again on resume. Handlers are installed before acquiring the lock so SIGINT/SIGTERM cannot terminate mid-
+  // creation between openSync("wx") and writeFileSync().
+  const stopState: { promise: Promise<unknown> | null } = { promise: null };
   const stopped = (sig: "SIGINT" | "SIGTERM") => {
-    if (stopping) return;
-    stopping = sig;
-    void stopAllSims().finally(() => {
-      rmSync(productFile(at.application), { force: true });
-      say(`stopped by ${sig} at row ${at.n}/${rows.length} ${at.application}`);
-      process.exit(sig === "SIGINT" ? 130 : 143);
+    if (stopState.promise) return;
+    if (heartbeat) clearInterval(heartbeat);
+    stopState.promise = stopAllSims().finally(() => {
+      try {
+        if (at.application) rmSync(productFile(at.application), { force: true });
+        if (started) say(`stopped by ${sig} at row ${at.n}/${rows.length} ${at.application}`);
+      } catch (e) {
+        console.error(`signal shutdown cleanup failed: ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        releaseLock();
+        exit(sig === "SIGINT" ? 130 : 143);
+      }
     });
   };
   const onSigint = () => stopped("SIGINT");
@@ -2547,45 +2787,59 @@ export async function runBatch(
     process.on("SIGINT", onSigint);
     process.on("SIGTERM", onSigterm);
   }
-  const runOne = deps.runOne ?? batchRow;
-  // Cascade circuit-breaker state is scoped to this run: resuming a paused batch always starts fresh.
-  let cascade = INITIAL_CASCADE;
   try {
-    for (const row of plan.run) {
-      if (stopping) return 1;
-      at = { n: rows.indexOf(row) + 1, application: row.application, t0: Date.now() };
-      const aside = clearRowDir(b.out, row.application, new Date().toISOString().replace(/[:.]/g, "-"));
-      if (aside) say(`${row.application}: what an earlier run left is moved to ${aside}`);
-      const inject = row.application === b.injectKill ? "kill" : row.application === b.injectDialog ? "dialog" : undefined;
-      const r = await runOne(row, b, inject);
-      if (stopping) return 1;
-      if ("pause" in r) {
-        say(`paused at row ${at.n}/${rows.length} ${row.application} (${"reason" in r.pause ? r.pause.reason : r.pause.kind}): ${r.pause.why}`);
-        return 3;
+    lock = await acquireBatchLock(b.out, { isPidAlive: deps.isPidAlive });
+    if (stopState.promise) return 1;
+    await (deps.checkAwake ?? hostKeptAwake)();
+    if (stopState.promise) return 1;
+    const plan = planBatch(b.out, rows, { kinds: b.rerunFailed ? ["driver-failed"] : [], applications: b.rerun });
+    // A failure on purpose needs a row that runs.
+    for (const a of [b.injectKill, b.injectDialog]) if (a !== undefined && !plan.run.some((r) => r.application === a)) throw new Error(`${a} is no row this batch runs (not in it, or it has a result)`);
+    started = true;
+    say(`batch of ${rows.length} rows of ${b.list}: ${plan.finished.length} with a result, ${plan.run.length} to run`);
+    heartbeat = setInterval(() => say(heartbeatLine(at.n, rows.length, at.application, currentStep, (Date.now() - at.t0) / 60_000)), HEARTBEAT_MS);
+    const runOne = deps.runOne ?? batchRow;
+    // Cascade circuit-breaker state is scoped to this run: resuming a paused batch always starts fresh.
+    let cascade = INITIAL_CASCADE;
+    try {
+      for (const row of plan.run) {
+        if (stopState.promise) return 1;
+        at = { n: rows.indexOf(row) + 1, application: row.application, t0: Date.now() };
+        const aside = clearRowDir(b.out, row.application, new Date().toISOString().replace(/[:.]/g, "-"));
+        if (aside) say(`${row.application}: what an earlier run left is moved to ${aside}`);
+        const inject = row.application === b.injectKill ? "kill" : row.application === b.injectDialog ? "dialog" : undefined;
+        const r = await runOne(row, b, inject);
+        if (stopState.promise) return 1;
+        if ("pause" in r) {
+          say(`paused at row ${at.n}/${rows.length} ${row.application} (${"reason" in r.pause ? r.pause.reason : r.pause.kind}): ${r.pause.why}`);
+          return 3;
+        }
+        const next = stepCascade(cascade, r);
+        cascade = next.state;
+        const recorded = next.trip ? { ...r, paused: next.trip.why } : r;
+        writeResult(b.out, recorded);
+        say(rowLine(at.n, rows.length, recorded));
+        if (next.trip) {
+          say(`paused at row ${at.n}/${rows.length} ${row.application} (cascade): ${next.trip.why}`);
+          return 3;
+        }
       }
-      const next = stepCascade(cascade, r);
-      cascade = next.state;
-      const recorded = next.trip ? { ...r, paused: next.trip.why } : r;
-      writeResult(b.out, recorded);
-      say(rowLine(at.n, rows.length, recorded));
-      if (next.trip) {
-        say(`paused at row ${at.n}/${rows.length} ${row.application} (cascade): ${next.trip.why}`);
-        return 3;
-      }
+    } catch (e) {
+      // Whatever breaks the batch itself is in its log, the row without a result.
+      if (!stopState.promise) say(`stopped at row ${at.n}/${rows.length} ${at.application} by an error of the batch: ${e instanceof Error ? e.message : String(e)}`);
+      throw e;
     }
-  } catch (e) {
-    // Whatever breaks the batch itself is in its log, the row without a result.
-    say(`stopped at row ${at.n}/${rows.length} ${at.application} by an error of the batch: ${e instanceof Error ? e.message : String(e)}`);
-    throw e;
+    say(`batch done: ${summary(loggedRows(readFileSync(join(b.out, BATCH_LOG), "utf8")).filter((l) => rows.some((r) => r.application === l.application)))}`);
+    return 0;
   } finally {
-    clearInterval(heartbeat);
-    if (signals && !stopping) {
+    if (heartbeat) clearInterval(heartbeat);
+    if (stopState.promise) await stopState.promise;
+    if (signals) {
       process.off("SIGINT", onSigint);
       process.off("SIGTERM", onSigterm);
     }
+    releaseLock();
   }
-  say(`batch done: ${summary(loggedRows(readFileSync(join(b.out, BATCH_LOG), "utf8")).filter((l) => rows.some((r) => r.application === l.application)))}`);
-  return 0;
 }
 
 // ---- the command line ----
