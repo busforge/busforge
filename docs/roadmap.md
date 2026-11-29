@@ -228,7 +228,8 @@ depends on is hardware-proven.
   A factory image is not yet detected: `Hardware2Program/@LoadedImage` has to be taken from the catalogue
   at import and reach the write path, as the PEI program does, so that a product whose factory image
   holds the com-object table is refused the same writes. An ETS capture of a download of either kind
-  settles what the table holds; no product in the test corpus is of either kind.
+  settles what the table holds; no recorded application in the test corpus names a download plugin, and
+  the factory-image products present in the catalogue sweep are currently refused or incomplete.
 - **The default branch of a `<choose>` no ETS download decides.** ETS takes no default branch of a choose
   on a ParameterRef nothing places, as its downloads of shown parameters' refs show, and takes it on a
   memoryless page parameter heading a reached block, numeric ones included
