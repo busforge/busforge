@@ -14,11 +14,12 @@ import { corpusProjects, counted, countedMismatches, countMismatches, loadedImag
 
 // ETS's own record of its last download of a device, kept in every project it saves
 // (docs/verification.md, "ETS's download record"), held against Busforge's images offline: for every
-// device of every corpus project that carries one, each byte ETS's record marks as its own equals the
-// byte Busforge builds for the configuration the project stores. The projects are read through
-// captures/ets-download-records.json.gz (tools/ets-records.ts), because most of them are
-// password-protected. The lists below name devices by application and count projects, so no
-// installation's addresses or files are named here.
+// completely downloaded device of every corpus project carrying a record whose full download
+// Busforge supports, each byte ETS's record marks as its own equals the byte Busforge builds for
+// the configuration the project stores (not-loaded and Busforge-refused records are listed explicitly
+// below). The projects are read through captures/ets-download-records.json.gz (tools/ets-records.ts),
+// because most of them are password-protected. The lists below name devices by application and count
+// projects, so no installation's addresses or files are named here.
 
 // Generous: parsing the Jung and the OpenKNX applications alone takes seconds, and the comparison builds
 // every distinct device configuration of the corpus projects.
@@ -40,14 +41,17 @@ const KNOWN_DEVIATIONS = [
 // from Hardware2Program/@LoadedImage seeded on insert), or Busforge refuses the device's full download.
 const NOT_COMPARED = [
   "M-0004_A-1111-12-8CCD-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-0004_A-1151-22-3144-O000A refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-0004_A-7072-21-99A7-O000A not loaded: links (1 project)",
   "M-0004_A-7072-21-99A7-O000A not loaded: parameters (2 projects)",
   "M-0006_A-C016-10-A81B-O00C5 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-11-8BA5-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-12-4894-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-13-2D41-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-0006_A-C020-11-7AE2-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0009_A-20D0-11-5704-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0009_A-2148-20-A35F-O0073 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
+  "M-000C_A-1841-10-5CEF-O0064 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-20D3-11-4134-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-20D4-11-FFF7-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-2101-10-E951-O00A7 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
@@ -59,12 +63,14 @@ const NOT_COMPARED = [
   "M-0073_A-204D-10-5809 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0073_A-204E-10-1232 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0073_A-205D-11-81F8 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-0073_A-205E-12-E734 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0083_A-0004-32-A137 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0083_A-0005-32-5189 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0085_A-002B-21-4744 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0085_A-003F-11-70F8 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0085_A-0072-30-69AA not loaded: links (13 projects)",
   "M-0088_A-1087-10-2458-O00C9 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-008B_A-2151-11-5B8A-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-008F_A-0002-01-4BA3 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00A7_A-2101-10-A85C refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00A7_A-2103-10-DB2A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
@@ -72,9 +78,12 @@ const NOT_COMPARED = [
   "M-00A7_A-2151-10-1954 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00BE_A-1036-11-8ECA-O00C9 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00EF_A-AC12-12-C529 not loaded: application (1 project)",
+  "M-00EF_A-AC13-11-8E39 not loaded: application (1 project)",
+  "M-0107_A-014A-10-D9A4 refused: PARAM_BYTE_ORDER_UNSUPPORTED (1 project)",
   "M-0107_A-014B-10-63A7 refused: PARAM_BYTE_ORDER_UNSUPPORTED (1 project)",
   "M-011E_A-2151-10-2E64-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-011E_A-BCC1-10-3D23 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-011E_A-BCC2-10-A0A3 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-011F_A-0694-10-F07A-O0083 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0148_A-0001-20-A670-O0148 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-0148_A-0001-30-2E6A-O0148 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
@@ -84,13 +93,16 @@ const NOT_COMPARED = [
   "M-018D_A-204C-11-0367-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-2175-11-4D89-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-21A4-11-91C5-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-018D_A-2224-11-6992-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0191_A-0001-20-D3CF refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0196_A-0094-10-C108 refused: PARAM_BYTE_ORDER_UNSUPPORTED (1 project)",
   "M-01B9_A-004A-10-6D2B-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-01C6_A-0120-11-6BC4 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-01C6_A-0208-10-D341 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
+  "M-01C6_A-0911-10-7950-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-01C8_A-0020-17-FFBF refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-01C8_A-0021-13-5743 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
+  "M-01C8_A-0022-13-0603 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-01E6_A-2330-10-A436-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-01F9_A-0001-01-E827 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0216_A-0001-01-9381 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
@@ -98,11 +110,14 @@ const NOT_COMPARED = [
   "M-0263_A-1050-10-BC0D-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-028D_A-0033-10-E3EE-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-028D_A-0043-10-2472-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
+  "M-028D_A-0055-10-2043-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-02C0_A-0001-11-ADD1 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-02D2_A-0001-11-F9F9 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
+  "M-02D2_A-0021-13-13E9-O01C8 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-02EB_A-0043-10-3C13-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-02F5_A-0001-11-B584 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-02F5_A-0002-10-01DF refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
+  "M-02F5_A-0002-11-57D2 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-035D_A-2002-10-DC1B refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
 ];
 
@@ -189,7 +204,10 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
     const beforeDownload = all.filter(({ d }) => !!d.loadedImage && !d.etsLoaded.application);
     expect(missing.map(({ project, d }) => `${project} ${d.ia}`)).toEqual([]);
     expect(withoutProp.map(({ project, d }) => `${project} ${d.ia}`)).toEqual([]);
-    const pinnedBeforeDownload = ["M-00EF_A-AC12-12-C529 (1 project)"];
+    const pinnedBeforeDownload = [
+      "M-00EF_A-AC12-12-C529 (1 project)",
+      "M-00EF_A-AC13-11-8E39 (1 project)",
+    ];
     expectNoMismatch(countedMismatches(beforeDownload.map(({ project, d }) => ({ what: d.application, project })), pinnedBeforeDownload));
     expect(counted(beforeDownload.map(({ d }) => d.application))).toEqual(pinnedBeforeDownload);
     // Every pre-download record must equal the product's catalogue factory image (Hardware2Program) verbatim.
@@ -201,7 +219,7 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       expect(d.loadedImage).toBe(tag.match(/\bLoadedImage="([^"]+)"/)?.[1]);
       expect(d.checkSums).toBe(tag.match(/\bCheckSums="([^"]+)"/)?.[1]);
     }
-    expectNoMismatch(countMismatches([{ what: "devices with ETS's download record", found: withRecord.length, pinned: 723, byProject: tally(withRecord.map((w) => w.project)) }]));
+    expectNoMismatch(countMismatches([{ what: "devices with ETS's download record", found: withRecord.length, pinned: 781, byProject: tally(withRecord.map((w) => w.project)) }]));
     expect(all.filter(({ d }) => !d.loadedImage && d.etsLoaded.application).length).toBeGreaterThan(100);
   });
 
@@ -240,28 +258,42 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-0001_A-20DE-22-6369-O000A": ["CCITT-FALSE"],
       "M-0001_A-20DF-22-4073-O000A": ["CCITT-FALSE"],
       "M-0001_A-3031-22-F7F8-O000A": ["CCITT-FALSE"],
+      "M-0004_A-1151-22-3144-O000A": ["CCITT-FALSE"],
       "M-0004_A-7072-21-99A7-O000A": ["CCITT"],
+      "M-0005_A-0AB2-14-B686": ["CCITT"],
       "M-0008_A-1192-21-8CE3-O000A": ["CCITT-FALSE"],
+      "M-0008_A-1194-21-00D8-O000A": ["CCITT-FALSE"],
       "M-0009_A-20D0-11-5704-O000A": ["CCITT"],
       "M-0009_A-2148-20-A35F-O0073": ["CCITT"],
       "M-000A_A-20DE-23-4D59": ["CCITT-FALSE"],
+      "M-000A_A-20DF-23-30E6": ["CCITT-FALSE"],
+      "M-000A_A-3030-24-E2B7": ["CCITT-FALSE"],
+      "M-000A_A-3031-23-89A2": ["CCITT-FALSE"],
+      "M-000A_A-C02B-21-34BE": ["CCITT-FALSE"],
       "M-000C_A-1337-10-C0E0": ["CCITT"],
       "M-000C_A-1337-11-B300-O008E": ["CCITT"],
+      "M-000C_A-1841-10-5CEF-O0064": ["CCITT"],
       "M-000C_A-1842-10-CF8E-O0064": ["CCITT-FALSE"],
       "M-0019_A-000C-11-DE9F-O00FC": ["CCITT-FALSE"],
       "M-0019_A-512A-10-B52E": ["CCITT-FALSE"],
+      "M-0019_A-530A-10-A3A0": ["CCITT-FALSE"],
       "M-0022_A-2101-10-E951-O00A7": ["CCITT"],
       "M-002C_A-05E2-10-FC64": ["CCITT-FALSE"],
       "M-002C_A-05F7-13-A3A1-O0085": ["CCITT-FALSE"],
+      "M-002C_A-05F9-13-3274-O0085": ["CCITT-FALSE"],
       "M-0048_A-0103-11-72A2": ["CCITT-FALSE"],
       "M-0048_A-0150-11-6055": ["CCITT-FALSE"],
       "M-0048_A-0232-11-FEC8": ["CCITT-FALSE"],
+      "M-0048_A-0238-11-0D62": ["CCITT-FALSE"],
       "M-0048_A-493B-21-B471": ["CCITT"],
       "M-004E_A-9000-10-2B9B": ["CCITT"],
+      "M-004E_A-9000-20-92EE": ["CCITT"],
       "M-0052_A-FF40-13-5AED": ["CCITT"],
       "M-0052_A-FF50-13-F655": ["CCITT"],
       "M-0059_A-7010-10-C902": ["CCITT-FALSE"],
       "M-0064_A-3020-10-D25F-O000A": ["CCITT-FALSE"],
+      "M-0064_A-3300-10-B242": ["CCITT"],
+      "M-006B_A-FFDD-10-C619": ["CCITT-FALSE"],
       "M-006B_A-FFEA-10-9CFF": ["CCITT"],
       "M-006E_A-FFE8-10-F4FD-O006B": ["CCITT"],
       "M-0072_A-1500-12-ACA6": ["CCITT-FALSE"],
@@ -270,6 +302,7 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-0073_A-204D-10-5809": ["CCITT"],
       "M-0073_A-204E-10-1232": ["CCITT"],
       "M-0073_A-205D-11-81F8": ["CCITT"],
+      "M-0073_A-205E-12-E734": ["CCITT"],
       "M-0076_A-002C-01-0748": ["CCITT"],
       "M-007C_A-0009-11-7A87": ["CCITT"],
       "M-0083_A-0004-32-A137": ["CCITT"],
@@ -281,20 +314,27 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-0085_A-0033-22-81DC": ["CCITT"],
       "M-0085_A-003F-11-70F8": ["CCITT"],
       "M-0085_A-0072-30-69AA": ["CCITT-FALSE"],
+      "M-0085_A-00BC-11-7187": ["CCITT-FALSE"],
       "M-0085_A-00BC-12-78B4": ["CCITT-FALSE"],
       "M-0087_A-1101-10-4BCB": ["CCITT-FALSE"],
       "M-0087_A-1151-10-0D12": ["CCITT-FALSE"],
       "M-0087_A-1201-10-5C35": ["CCITT-FALSE"],
+      "M-0087_A-1251-10-49AE": ["CCITT-FALSE"],
       "M-0087_A-6131-10-61CC": ["CCITT"],
       "M-0088_A-7315-11-401D-O0048": ["CCITT-FALSE"],
       "M-008B_A-000C-20-166E-O0085": ["CCITT-FALSE"],
       "M-008B_A-0043-13-ADE4-O0085": ["CCITT"],
       "M-008B_A-010A-10-BA9A": ["CCITT"],
       "M-008B_A-010B-10-50DD": ["CCITT"],
+      "M-008B_A-1312-10-66F6": ["CCITT"],
+      "M-008B_A-1315-10-61D8": ["CCITT"],
+      "M-008B_A-2151-11-5B8A-O0072": ["CCITT"],
       "M-008E_A-5739-35-85D7": ["CCITT"],
+      "M-008E_A-6400-31-55CE": ["CCITT"],
       "M-00A0_A-20DE-12-560D-O000A": ["CCITT"],
       "M-00A0_A-20DE-22-1FAB-O000A": ["CCITT-FALSE"],
       "M-00A0_A-20DF-12-AEEA-O000A": ["CCITT"],
+      "M-00A0_A-20DF-22-A4A5-O000A": ["CCITT-FALSE"],
       "M-00A2_A-1500-12-FCC8-O0072": ["CCITT-FALSE"],
       "M-00A7_A-2101-10-A85C": ["CCITT"],
       "M-00A7_A-2103-10-DB2A": ["CCITT"],
@@ -305,17 +345,23 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-00B6_A-0001-01-9BAE-O0184": ["CCITT"],
       "M-00B6_A-0001-01-CE00-O0153": ["CCITT"],
       "M-00B6_A-0004-03-1AFE-O0153": ["CCITT"],
+      "M-00B6_A-0008-01-8804-O0153": ["CCITT"],
       "M-00C5_A-0366-11-7FCE": ["CCITT"],
       "M-00C5_A-0367-10-EBAF": ["CCITT"],
       "M-00C5_A-051A-10-CE50": ["CCITT-FALSE"],
+      "M-00C5_A-051B-10-1482": ["CCITT-FALSE"],
       "M-00C8_A-2104-30-BC42": ["CCITT-FALSE"],
       "M-00C8_A-2720-71-89E1": ["CCITT-FALSE"],
       "M-00C8_A-2721-71-BE7F": ["CCITT-FALSE"],
+      "M-00C8_A-2722-71-9D31": ["CCITT-FALSE"],
       "M-00EF_A-AC12-12-C529": ["CCITT"],
+      "M-00EF_A-AC13-11-8E39": ["CCITT"],
       "M-00FC_A-0001-20-6216": ["CCITT"],
       "M-00FC_A-0004-10-D456": ["CCITT"],
       "M-00FC_A-0005-11-30ED": ["CCITT-FALSE"],
+      "M-00FC_A-000A-11-5E09": ["CCITT-FALSE"],
       "M-0106_A-5020-42-7EAE": ["CCITT"],
+      "M-0107_A-014A-10-D9A4": ["CCITT"],
       "M-0107_A-014B-10-63A7": ["CCITT-FALSE"],
       "M-010B_A-0101-10-D3C0": ["CCITT"],
       "M-0119_A-0001-02-07BC": ["CCITT"],
@@ -324,46 +370,61 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-011B_A-0002-02-ED1E-O0119": ["CCITT"],
       "M-011E_A-2151-10-2E64-O0072": ["CCITT"],
       "M-011E_A-BCC1-10-3D23": ["CCITT-FALSE"],
+      "M-011E_A-BCC2-10-A0A3": ["CCITT-FALSE"],
       "M-011F_A-0694-10-F07A-O0083": ["CCITT-FALSE"],
       "M-0159_A-3130-10-6C3B-O00C5": ["CCITT"],
       "M-0159_A-3130-12-9E88-O00C5": ["CCITT"],
+      "M-0159_A-3230-10-02E1-O00C5": ["CCITT"],
       "M-0159_A-FF41-11-57C3": ["CCITT"],
       "M-0159_A-FF42-30-170B": ["CCITT"],
       "M-015A_A-A020-16-2D40-O00F4": ["CCITT"],
       "M-015A_A-A021-16-0A26-O00F4": ["CCITT"],
       "M-0160_A-022B-10-BCA2-O0085": ["CCITT"],
+      "M-0160_A-035D-10-5B90-O0085": ["CCITT-FALSE"],
       "M-0162_A-0003-11-02FF": ["CCITT"],
       "M-0162_A-0004-11-F245": ["CCITT"],
       "M-0162_A-0005-20-DE24": ["CCITT"],
+      "M-0162_A-0005-21-E059": ["CCITT"],
       "M-017D_A-1000-20-BBE8": ["CCITT"],
       "M-017D_A-1000-30-1C00": ["CCITT"],
       "M-017D_A-1001-20-5DF5": ["CCITT"],
+      "M-017D_A-1001-30-ABA3": ["CCITT"],
       "M-018A_A-0002-11-CB24": ["CCITT"],
       "M-018D_A-204C-11-0367-O0073": ["CCITT"],
       "M-018D_A-2175-11-4D89-O0073": ["CCITT"],
       "M-018D_A-21A4-11-91C5-O0073": ["CCITT"],
+      "M-018D_A-2224-11-6992-O0073": ["CCITT"],
       "M-01A7_A-0000-01-05CB": ["CCITT"],
       "M-01A7_A-0001-01-E5AD": ["CCITT"],
       "M-01A7_A-0002-01-1E28": ["CCITT"],
+      "M-01A7_A-0003-01-098C": ["CCITT"],
       "M-01B9_A-004A-10-6D2B-O0085": ["CCITT"],
       "M-01B9_A-0080-10-2171-O0085": ["CCITT-FALSE"],
+      "M-01B9_A-0085-10-1B68-O0085": ["CCITT-FALSE"],
+      "M-01C6_A-0911-10-7950-O0072": ["CCITT"],
       "M-01C8_A-0020-17-FFBF": ["CCITT"],
       "M-01DF_A-0101-20-61B4": ["CCITT"],
       "M-01E6_A-2330-10-A436-O0073": ["CCITT"],
       "M-01E7_A-0001-01-5AEA": ["CCITT"],
       "M-01E7_A-0001-01-BA57": ["CCITT"],
       "M-01E7_A-0001-04-748F": ["CCITT"],
+      "M-01E7_A-0001-04-F67C": ["CCITT"],
       "M-01F9_A-0001-01-D793": ["CCITT"],
       "M-01F9_A-0001-01-E827": ["CCITT"],
       "M-01FC_A-0001-01-86BD": ["CCITT"],
       "M-01FC_A-0001-02-905E": ["CCITT"],
       "M-021B_A-20DE-23-54C8-O000A": ["CCITT-FALSE"],
+      "M-021B_A-20DF-23-2C0E-O000A": ["CCITT-FALSE"],
       "M-021E_A-0016-11-6EC4": ["CCITT"],
       "M-021E_A-0016-12-1F35": ["CCITT"],
       "M-021E_A-0017-10-3752": ["CCITT"],
       "M-021E_A-0017-11-57D9": ["CCITT"],
+      "M-021E_A-0017-12-F514": ["CCITT"],
+      "M-021E_A-0018-11-03AF": ["CCITT"],
+      "M-021E_A-0018-12-4719": ["CCITT"],
       "M-0228_A-07D0-03-27D5": ["CCITT"],
       "M-0228_A-177A-14-995D": ["CCITT"],
+      "M-0228_A-2000-15-63CC": ["CCITT"],
       "M-0233_A-0001-01-F10C": ["CCITT"],
       "M-0234_A-6700-10-1BB3-O023E": ["CCITT"],
       "M-023E_A-AC01-10-9B00": ["CCITT"],
@@ -376,9 +437,11 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-027D_A-061A-10-92E9-O00C5": ["CCITT"],
       "M-027D_A-1204-10-B438-O0085": ["CCITT-FALSE"],
       "M-027D_A-1206-10-99CC-O0085": ["CCITT-FALSE"],
+      "M-027D_A-1208-10-ABF4-O0085": ["CCITT-FALSE"],
       "M-028D_A-0033-10-E3EE-O0085": ["CCITT"],
       "M-028D_A-0043-10-2472-O0085": ["CCITT"],
       "M-028D_A-004F-10-9C97-O0085": ["CCITT"],
+      "M-028D_A-0055-10-2043-O0085": ["CCITT"],
       "M-02A8_A-A050-21-627E-O000A": ["CCITT-FALSE"],
       "M-02A8_A-A050-22-712F-O000A": ["CCITT-FALSE"],
       "M-02AA_A-0081-10-72A7-O0085": ["CCITT-FALSE"],
@@ -388,14 +451,17 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       "M-02D2_A-0001-11-F9F9": ["CCITT-FALSE"],
       "M-02D2_A-001D-10-4696-O0085": ["CCITT-FALSE"],
       "M-02DC_A-001A-10-9F5A-O0085": ["CCITT-FALSE"],
+      "M-02DC_A-002A-10-75CD-O0085": ["CCITT-FALSE"],
       "M-02EB_A-0043-10-3C13-O0085": ["CCITT"],
       "M-02EB_A-004B-10-0165-O0085": ["CCITT"],
+      "M-02EB_A-0094-10-FB92-O0085": ["CCITT-FALSE"],
       "M-02F5_A-0001-10-406C": ["CCITT"],
       "M-030A_A-C050-03-1A3B-O00A0": ["CCITT"],
       "M-030A_A-C053-04-D6C0-O00A0": ["CCITT"],
       "M-030A_A-C056-04-FFC4-O00A0": ["CCITT"],
       "M-0338_A-005E-10-5FB0-O0085": ["CCITT"],
       "M-0338_A-0075-10-CFEC-O0085": ["CCITT-FALSE"],
+      "M-0338_A-0081-10-3D90-O0085": ["CCITT-FALSE"],
       "M-035D_A-2002-10-DC1B": ["CCITT"],
     });
     expect(regions).toBeGreaterThan(50);
@@ -433,12 +499,12 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
     // The named lists are held to the canonical form too: sorted, one line per entry, the plural right.
     expect(counted(found.map((f) => f.what))).toEqual(pinnedDeviations);
     expect(counted(notCompared.map((f) => f.what))).toEqual(NOT_COMPARED);
-    // 645 compared records of 182 distinct device states (479610 bytes) across 723 records in all corpus projects
-    // (723 = 645 compared + 78 not compared: 17 not loaded, 61 refused).
+    // 689 compared records of 226 distinct device states (629105 bytes) across 781 records in all corpus projects
+    // (781 = 689 compared + 92 not compared: 18 not loaded, 74 refused).
     const pinned: PinnedCount[] = [
-      { what: "compared records", found: comparedIn.length, pinned: 645, byProject: tally(comparedIn) },
-      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 182, byProject: tally(distinctIn) },
-      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 479610, byProject: bytesIn },
+      { what: "compared records", found: comparedIn.length, pinned: 689, byProject: tally(comparedIn) },
+      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 226, byProject: tally(distinctIn) },
+      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 629105, byProject: bytesIn },
     ];
     expectNoMismatch(countMismatches(pinned));
   }, TIMEOUT);

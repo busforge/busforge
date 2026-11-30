@@ -228,7 +228,8 @@ ETS keeps a record of each download in the project it saves afterwards, on the d
 before ETS downloads the application) and `CheckSums` (the CRCs the device reported for them, or the
 catalogue's factory CRCs). It is a second ETS oracle that needs no capture: Busforge's image for the
 configuration the project stores is held against ETS's bytes offline, for every completely downloaded
-device of every project that carries a record (`tools/ets-records.test.ts`).
+device carrying a record whose full download Busforge supports (not-loaded and Busforge-refused
+records are named explicitly in `tools/ets-records.test.ts`).
 
 **Which devices carry one.** Every device whose application's load procedure names
 `LdCtrlLoadImageProp`, once ETS has downloaded it, and only for the load-state machines 3 and 4
@@ -236,10 +237,11 @@ device of every project that carries a record (`tools/ets-records.test.ts`).
 (`Hardware2Program/@LoadedImage` and `@CheckSums`, such as the IPAS PowerBlock o16) also carries
 that record on `DeviceInstance` before ETS downloads its application; the comparison excludes
 devices whose `DeviceInstance/@ApplicationProgramLoaded` flag is false. In the test corpus: every
-MV-07B0 application and the Gira Tastsensor 3 Komfort (MV-0705). The applications without
-`LdCtrlLoadImageProp` (MDT BE-02001.02 and BE-06001.02, ABB US/U 4.2, Theben TheLuxa P300 and
-Meteodata 140 S, the Auro presence detector, the Steinel TruePresence, the MDT IP Interface Secure)
-carry none, also after a download.
+MV-07B0 application whose load procedure declares `LdCtrlLoadImageProp`, and the Gira Tastsensor 3
+Komfort (MV-0705). The applications without `LdCtrlLoadImageProp` (including MV-07B0 applications
+whose load procedure omits it, as well as MDT BE-02001.02 and BE-06001.02, ABB US/U 4.2, Theben
+TheLuxa P300 and Meteodata 140 S, the Auro presence detector, the Steinel TruePresence, and the MDT
+IP Interface Secure) carry none, also after a download.
 
 **The layout**, little-endian throughout (`packages/project/src/loadedimage.ts`, which refuses every
 kind, object, flag and mask value below that the corpus does not show, and any length that does not
