@@ -220,6 +220,16 @@ depends on is hardware-proven.
   that disagree, `Delay`, `MapError`, `InvokeFunctionProp`, `MasterReset`, `TaskPtr`, `TaskCtrl2`,
   property writes inside the load, `DeclarePropDesc`, `CompareRelMem`, `<choose>` in a procedure: what is
   shown of each and what settles it is in [load-procedures.md](load-procedures.md#steps-refused-until-a-capture-shows-them).
+- **Coded refusals backed by ETS 6.4.1 simulator wire captures.** The catalogue reference sweep
+  ([status.md](status.md#catalogue-reference-into-a-simulator)) records **124** rows where ETS 6.4.1
+  completed an application download into the simulator and Busforge returned a coded refusal, across eight
+  classes: `PARAM_HIDDEN_UNSUPPORTED` (63), `FULL_DOWNLOAD_SEGMENT_UNKNOWN` (28),
+  `FULL_DOWNLOAD_STEP_UNSUPPORTED` (10), `LOAD_PROCEDURE_SIZE_MISMATCH` (6),
+  `COM_OBJECT_TABLE_EMPTY` (6), `LOAD_STEP_UNSUPPORTED` (5),
+  `TASK_SEGMENT_MANUFACTURER_UNSUPPORTED` (3), and `PARAM_BYTE_ORDER_UNSUPPORTED` (3). Their stored
+  wire captures in the private test corpus allow these refusals to be investigated, lifted where the
+  captures settle the bytes, and verified offline against ETS without hardware (as simulator
+  reference evidence, not hardware proof).
 - **The com-object table of an application with an ETS download plugin, or a product with a factory
   image.** The communication flag of an object without a group address is shown cleared only for
   applications without a download plugin on products without a factory image

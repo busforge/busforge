@@ -21,6 +21,7 @@ One vocabulary, used in every table on this page. A cell may add scope after the
 | **hardware** | Driven against a real KNX device on a live bus through the production endpoints, and verified by reading the device back byte-for-byte and/or by observing the device act on the bus. |
 | **hardware (bytes only)** | As above, but the proof stops at the read-back: the device holds our bytes. No bus-observable behaviour was available to assert (e.g. a write-only output). |
 | **offline byte-match** | Our bytes compared against an ETS capture of the same operation. No device involved. |
+| **reference into a simulator** | ETS 6 and Busforge each drive an application download (full or partial form as ETS chooses, with default parameters or a captured configuration on an own unit) into a fresh copy of the same simulated device (an own unit or a borrowed donor profile of the application's mask), and every compared load control, property write, restart, non-read service, and written byte (with its memory service) is matched. Proves parity with ETS on that simulated unit, never hardware behaviour or a mask family. |
 | **real input files** | Exercised against real ETS project and manufacturer catalog files. No device involved. |
 | **tests only** | Unit, golden-master or route tests. Proves stability and codec math, nothing about a device. |
 | **not proven** | Implemented, but never exercised on the device, medium or channel in question. |
@@ -74,7 +75,7 @@ All hardware verification is on **twisted pair**.
 | Export / import the `.busforge` archive (optionally encrypted) | yes | tests only | |
 | Place a catalog device, replace a device and migrate its links | yes | hardware | Driven end to end into a real commission. One UI gap: links hidden by parameter visibility have no mapping row (`REPLACE_MAPPING_INCOMPLETE`). |
 | DCA-replacement plugins (native views instead of a Windows ETS plugin) | partial | tests only | One read-only module (Theben DALI gateway) rendering fixtures, groups and scenes from the DCA backup store the ETS project carries; nothing is read from or written to the device. |
-| Application code / firmware download (LSM 5) | no | not implemented | A System 7 full download writes the application's static code segments from the product data; there is no separate code-load capability. Hardware whose Hardware2Program names a PEI program next to its application takes no full download: the import records the PEI program and the download is refused before anything is sent (`HARDWARE_PEI_PROGRAM_UNSUPPORTED`, [load-procedures.md](load-procedures.md#the-rules-by-level), R9). No product of ours carries one; tests only. Busforge takes such a device's application from the two ApplicationProgramRefs, the one whose program declares `ProgramType="ApplicationProgram"`; where the imported file does not carry both programs or they do not tell, the device imports without its application and the operations on it refuse (`APP_PROGRAM_MISSING`). Shown on synthetic product data only; no real export of such hardware has been read. |
+| Application code / firmware download (LSM 5) | no | not implemented | A System 7 full download writes the application's static code segments from the product data; there is no separate code-load capability. Hardware whose Hardware2Program names a PEI program next to its application takes no full download: the import records the PEI program and the download is refused before anything is sent (`HARDWARE_PEI_PROGRAM_UNSUPPORTED`, [load-procedures.md](load-procedures.md#the-rules-by-level), R9), never driven on hardware. Busforge takes such a device's application from the two ApplicationProgramRefs, the one whose program declares `ProgramType="ApplicationProgram"`; where the imported file does not carry both programs or they do not tell, the device imports without its application and the operations on it refuse (`APP_PROGRAM_MISSING`). Real two-program (PEI) exports from the catalogue sweep are in the private test corpus and their application resolution is verified by `tools/hardware-applications.test.ts`; the full-download refusal and missing-program fallback remain tests only. |
 | Property-based loading (interface-object devices with no memory image) | no | not implemented | |
 | System 1 devices | read; one write | hardware (one product) | Their EEPROM segment is read and decoded (parameters; group tables when empty), under a secure session where the device runs one. Written: the download of a Data Secure KNXnet/IP interface on MV-0012, as ETS runs it (the mask's procedure, the security object, the KNXnet/IP parameter object), on the parameter and the full-download route; shown on the MDT IP Interface Secure (below). Every other System 1 write is refused ([device-support.md](device-support.md#known-gaps)). |
 | System 2 / System 300 devices | no | not implemented | Recognised by mask and refused, never routed into a path that guesses. |
@@ -561,6 +562,29 @@ spec states why no behaviour is observable.
   them. The device-in-service spec drives exactly those two on a commissioned unit, each reverted, and
   offers a full download of the configuration found on request; the two writes and the full download pass on
   hardware in both channels, with the witness's read answered and the link surviving the restart.
+
+## Catalogue reference into a simulator
+
+Beside the real-hardware runs above, the private test corpus holds a reference sweep against ETS 6.4.1
+into a simulated device (`tools/ets-sweep.ts`, [testing.md](testing.md#a-sweep-row-ets-and-busforge-into-the-same-simulated-unit))
+covering default-parameter application downloads (full or partial form as ETS chooses, alongside
+own-unit calibration rows) across masks `MV-07B0`, `MV-0705`, and `MV-0701`: **540** stored rows
+across **528** applications from **138** manufacturers, with **200 of 200** compared ETS `LoadedImage`
+records byte-identical over **594,384** bytes.
+
+- **237 `identical`** (203 `MV-07B0`, 30 `MV-0705`, 4 `MV-0701`): every compared load control, property
+  write, restart, non-read service, and written byte (with its memory service) matches ETS 6.4.1 on the
+  simulated unit.
+- **2** deliberate own-unit differential/full-image differences with identical final memory,
+  **0 `busforge-only`**, and **0** unexplained differences.
+- **124** coded Busforge refusals with ETS 6.4.1 wire captures kept for offline follow-up
+  ([roadmap.md](roadmap.md#device-coverage)).
+- **177** donor/simulator refusals where the simulated unit cannot answer a request honestly without
+  inventing bytes.
+
+This is **reference into a simulator** evidence only: it makes no per-product claim and does not
+promote a mask family. Hardware proof remains the
+[Devices driven on real hardware](#devices-driven-on-real-hardware) table above.
 
 ## What green tests prove, and what they do not
 
