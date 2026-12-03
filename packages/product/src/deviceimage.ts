@@ -413,9 +413,13 @@ function absoluteSegmentTargets(
       // ETS's partial download activating the Theben Meteodata 140 S's threshold channel C14 (MV-0701)
       // wrote "20,0" into a 5-byte field as 32 30 2c 30 00 and "1,0" into a 4-byte field as 31 2c 30 00,
       // characters over <Data> bytes 32 and 19 (private corpus captures/meteodata-140s-ets6log-partial-c14-on.txt
-      // l. 183, row 09F0 of Memory[$4000-$5FFF]). Its <Data> held zeros behind the characters, so no capture
-      // of a System 7 product shows a zero written over a non-zero <Data> byte, nor a value filling its
-      // field, nor any text on System 1: those are refused.
+      // l. 183, row 09F0 of Memory[$4000-$5FFF]). ETS's partial download of the MDT BE-GT2Tx.01 (M-0083_A-008A-22-33A1,
+      // MV-0705) wrote the 5-character value of a 15-byte field at +1555 of AS-4620 as its characters and ten zeros
+      // over <Data> "Auswahl" (41 75 73 77 61 68 6c 00 …), a zero over the non-zero <Data> byte 68 at +1560 among
+      // them, and its neighbouring fields in the same 52-byte memory write alike (issue #6; the capture is the
+      // installation's and is not in the corpus). So the codec's zeros take the rest of the field whatever <Data>
+      // holds there, as on System B. No capture of a System 7 product shows a value filling its field, nor any
+      // text on System 1: those are refused.
       let textRefusal: ProductError | undefined;
       if (type.base === "Text") {
         const size = type.sizeInBit / 8;
@@ -427,9 +431,6 @@ function absoluteSegmentTargets(
           try { n = textLength(type, v); } catch (e) { if (!isTextRefusal(e)) throw e; textRefusal = e as ProductError; }
           if (n === size) {
             textRefusal = new ProductError("PARAM_TEXT_TOO_LONG", `text parameter ${param.id} at offset ${param.offset} of ${segId}: "${v}" takes ${n} bytes and fills its ${size}-byte field, which no ETS capture of a System 7 product shows; it holds at most ${size - 1} bytes`);
-          } else if (n !== undefined) {
-            const over = Array.from({ length: Math.max(0, size - n) }, (_, i) => param.offset! + n + i).find((o) => (seg.data[o] ?? 0) !== 0);
-            if (over !== undefined) textRefusal = new ProductError("PARAM_TEXT_UNSUPPORTED", `text parameter ${param.id} at offset ${param.offset} of ${segId}: "${v}" would write a zero over the <Data> byte ${seg.data[over].toString(16).padStart(2, "0")} at offset ${over}, which no ETS capture of a System 7 product shows`);
           }
         }
       }

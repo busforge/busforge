@@ -78,16 +78,18 @@ const textXml = `<?xml version="1.0" encoding="utf-8"?>
 
 // An active text parameter on System 7 is its characters and a closing zero, as ETS's partial download activating the
 // Theben Meteodata 140 S's channel C14 wrote "1,0" into a 4-byte field: 31 2c 30 00 over <Data> 19 00 00 00 (private
-// corpus captures/meteodata-140s-ets6log-partial-c14-on.txt l. 183, row 09F0). No capture shows a value filling its
-// field on System 7, a zero written over a non-zero <Data> byte, or a text on System 1: an absolute-segment build
-// refuses those, and the read-back's build leaves them unowned.
+// corpus captures/meteodata-140s-ets6log-partial-c14-on.txt l. 183, row 09F0), and its zeros go over whatever <Data>
+// holds behind the characters, as ETS's partial download of the MDT BE-GT2Tx.01 wrote a 5-character value over
+// <Data> "Auswahl" (issue #6). No capture shows a value filling its field on System 7, or a text on System 1: an
+// absolute-segment build refuses those, and the read-back's build leaves them unowned.
 test("an active text parameter on a System 7 absolute segment is written as ETS writes it, what no capture shows is refused", () => {
   const [t] = buildAbsoluteSegmentTargets(parseAppConfig(textXml), new Map());
   expect([[...t.bytes], t.owned.map((m) => (m ? 1 : 0))]).toEqual([[0x68, 0x69, 0x00, 0x00, 0x03], [1, 1, 1, 1, 1]]);
   const withData = (b64: string) => parseAppConfig(textXml.replace('MemoryType="EEPROM"/>', `MemoryType="EEPROM"><Data>${b64}</Data></AbsoluteSegment>`));
   const [c] = buildAbsoluteSegmentTargets(withData("GQAAAAA="), new Map([["M-0006_A-0001-01-0001_P-1_R", "1,0"]]));
   expect([...c.bytes.subarray(0, 4)]).toEqual([0x31, 0x2c, 0x30, 0x00]);
-  expect(() => buildAbsoluteSegmentTargets(withData("AAAHAAA="), new Map())).toThrow(expect.objectContaining({ code: "PARAM_TEXT_UNSUPPORTED" }));
+  const [z] = buildAbsoluteSegmentTargets(withData("AAAHAAA="), new Map());
+  expect([[...z.bytes.subarray(0, 4)], z.owned.slice(0, 4).map((m) => (m ? 1 : 0))]).toEqual([[0x68, 0x69, 0x00, 0x00], [1, 1, 1, 1]]);
   expect([...buildAbsoluteSegmentTargets(withData("AAAHAAA="), new Map([["M-0006_A-0001-01-0001_P-1_R", "abc"]]))[0].bytes.subarray(0, 4)]).toEqual([0x61, 0x62, 0x63, 0x00]);
   const full = new Map([["M-0006_A-0001-01-0001_P-1_R", "abcd"]]);
   expect(() => planAbsoluteSegmentFlash(parseAppConfig(textXml), full)).toThrow(expect.objectContaining({ code: "PARAM_TEXT_TOO_LONG" }));
@@ -100,14 +102,15 @@ test("an active text parameter on a System 7 absolute segment is written as ETS 
 });
 
 // The System 7 field checks count the characters' bytes in the application's text encoding: in UTF-8 "üü" takes the
-// whole 4-byte field (refused, as a filled field is), and "ü" takes two bytes, so its zeros fall on offsets 2 and 3.
+// whole 4-byte field (refused, as a filled field is), and "ü" takes two bytes, so its zeros fall on offsets 2 and 3,
+// over whatever <Data> holds there (issue #6).
 test("an active text parameter on a System 7 absolute segment is judged by its encoded bytes", () => {
   const utf8 = (data?: string) => parseAppConfig(textXml.replace("</Static>", '<Options TextParameterEncoding="utf-8"/></Static>')
     .replace('MemoryType="EEPROM"/>', data ? `MemoryType="EEPROM"><Data>${data}</Data></AbsoluteSegment>` : 'MemoryType="EEPROM"/>'));
   const P = "M-0006_A-0001-01-0001_P-1_R";
   expect(() => planAbsoluteSegmentFlash(utf8(), new Map([[P, "üü"]]))).toThrow(expect.objectContaining({ code: "PARAM_TEXT_TOO_LONG" }));
   expect([...buildAbsoluteSegmentTargets(utf8("AEEAAAA="), new Map([[P, "ü"]]))[0].bytes.subarray(0, 4)]).toEqual([0xc3, 0xbc, 0x00, 0x00]);
-  expect(() => buildAbsoluteSegmentTargets(utf8("AABBAAA="), new Map([[P, "ü"]]))).toThrow(expect.objectContaining({ code: "PARAM_TEXT_UNSUPPORTED" }));
+  expect([...buildAbsoluteSegmentTargets(utf8("AABBAAA="), new Map([[P, "ü"]]))[0].bytes.subarray(0, 4)]).toEqual([0xc3, 0xbc, 0x00, 0x00]);
 });
 
 test("with a device read-back, only owned bytes that actually differ are scheduled", () => {

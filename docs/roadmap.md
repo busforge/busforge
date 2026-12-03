@@ -65,10 +65,10 @@ depends on is hardware-proven.
 - **Text parameters beyond what ETS's images show.** Characters beyond ASCII that ETS's captures do not
   show (where the application declares no encoding, one above `FF` or one where ISO 8859-1,
   Windows-1252 and ISO 8859-15 differ, such as the euro sign; any under a declared encoding other than
-  `utf-8`; next capture: ETS downloads of such texts, with and without `iso-8859-15` declared), a value that fills its field where the application declares
+  `utf-8` and `iso-8859-1`; next capture: ETS downloads of such texts, with and without `iso-8859-15` declared), a value that fills its field where the application declares
   `TextParameterZeroTerminate` (the GVS AMMA), and text on
-  System 7 applications beyond what ETS's captures show (the Steinel M-008E; on the Meteodata 140 S a
-  value that fills its field or meets a non-zero `<Data>` byte) are refused until a capture shows them. The editor does not check a text against its field when it is saved: the
+  System 7 applications beyond what ETS's captures show (the Steinel M-008E; a value that fills its
+  field) are refused until a capture shows them. The editor does not check a text against its field when it is saved: the
   refusal comes at the flash
   ([device-memory-model.md](device-memory-model.md#which-parameter-types-reach-the-image-at-all)).
 - **Raw-data parameters (`TypeRawData`) beyond System B relative segments.** Active `TypeRawData`
