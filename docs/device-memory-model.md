@@ -473,20 +473,24 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
   parameter downloads write a changed device name and the change back the same way; on the Theben
   Meteodata 140 S (System 7) the partial download that switches a threshold channel on writes "20,0"
   into its 5-byte field as `32 30 2c 30 00` over a `<Data>` byte `32`, and "1,0" into its 4-byte field
-  as `31 2c 30 00` over a `<Data>` byte `19`. A text value is text, never a number: "123" is
+  as `31 2c 30 00` over a `<Data>` byte `19`; on the MDT BE-GT2Tx.01 (System 7) the partial download writes
+  a 5-character value into its 15-byte field as the characters and ten zeros over `<Data>` "Auswahl"
+  (`41 75 73 77 61 68 6c 00…`), a zero over the `<Data>` byte `68` among them (issue #6). A text value is text, never a number: "123" is
   `31 32 33 00…`. A character beyond ASCII takes the bytes of the application's
   `<Options TextParameterEncoding>`, which ETS's downloads of two synthetic System B products show
   (bussard's, MIT): where the application declares none, one byte per character, "Störung" as
   `53 74 F6 72 75 6E 67 00…`; where it declares `utf-8`, UTF-8, "Süd" as `53 C3 BC 64`, the field's
-  size counted in bytes. The encoding is the application's, so System 7 takes the same bytes, and its field checks count them; no
-  System 7 capture shows a character beyond ASCII. What no capture shows is refused
+  size counted in bytes. Where the application declares `iso-8859-1`, ETS's partial download of the MDT
+  BE-GT2Tx.01 (System 7) writes "°" as the single byte `B0` (issue #6): one byte per character from `A0` to
+  `FF`. The encoding is the application's, so System 7 takes the same bytes, and its field checks count them.
+  What no capture shows is refused
   (`PARAM_TEXT_UNSUPPORTED`, `PARAM_TEXT_TOO_LONG`): where the application declares no encoding a
   character above `FF` or one where ISO 8859-1, Windows-1252 and ISO 8859-15 give different bytes
-  (`80`-`9F`, and `A4`, `A6`, `A8`, `B4`, `B8`, `BC`-`BE`: the euro sign is one of them), a character beyond ASCII under any other declared encoding (an OpenKNX
+  (`80`-`9F`, and `A4`, `A6`, `A8`, `B4`, `B8`, `BC`-`BE`: the euro sign is one of them), under a declared
+  `iso-8859-1` a character above `FF` or a C1 control code (`80`-`9F`), a character beyond ASCII under any other declared encoding (an OpenKNX
   application declares `iso-8859-15`), a zero character, a value longer than its field, a value as long as
   its field where the application declares `<Options TextParameterZeroTerminate="true">` and on any
-  System 7 application (no System 7 capture shows a field filled), on System 7 a zero over a non-zero
-  `<Data>` byte (the Meteodata's `<Data>` holds zeros behind the characters), a field that is not
+  System 7 application (no System 7 capture shows a field filled), a field that is not
   whole bytes from bit 0, and any text parameter of a System 1 application. A value that begins or ends
   with a blank is refused as well (`PARAM_TEXT_EDGE_BLANK`): XML keeps those characters, so Busforge
   reads a value as written, blanks included and character references (`&#x9;`, `&#xA;`) decoded: a
