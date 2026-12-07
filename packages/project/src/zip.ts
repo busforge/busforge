@@ -19,7 +19,7 @@ export interface CDEntry { name: string; method: number; flags: number; modTime:
 // What one archive may unpack to. The largest entry of any project or product database in the corpus
 // unpacks to about 73 MiB and the largest archive to about 98 MiB in all; the caps leave room above
 // that and keep a deflate bomb from exhausting the server's memory before anything else can refuse it.
-// They hold per readZip call: an archive inside an archive (a project's P-*.zip) has its own.
+// They hold per openZip call: an archive inside an archive (a project's P-*.zip) has its own.
 export const ZIP_ENTRY_LIMIT = 512 * 1024 * 1024;
 export const ZIP_TOTAL_LIMIT = 1024 * 1024 * 1024;
 
@@ -133,7 +133,7 @@ function checkMethod(method: number): void {
 }
 
 // Unpacks an entry to exactly the size its central directory declares: inflation stops one byte past
-// it, so an entry can never unpack to more than readZip has already admitted under the caps.
+// it, so an entry can never unpack to more than openZip has already admitted under the caps.
 function decompress(data: Buffer, method: number, e: CDEntry): Buffer {
   checkMethod(method);
   let out: Buffer;
@@ -251,7 +251,23 @@ export function zipEncryption(buf: Buffer): "aes" | "zipcrypto" | "none" {
   return !e ? "none" : e.method === 99 ? "aes" : "zipcrypto";
 }
 
-export function readZip(buf: Buffer, password?: string): Map<string, Buffer> {
+// A validated ZIP archive whose entries are decrypted and decompressed on demand.
+// Opening checks the central directory, every local header, duplicate names (case-insensitively),
+// the per-entry and per-archive size caps, and encryption prerequisites without holding every
+// inflated entry in memory at once.
+export interface ZipArchive {
+  names(): string[];
+  entry(path: string): string | undefined;
+  entries(place: RegExp): string[];
+  read(name: string): Buffer | undefined;
+  // Decrypt and inflate the smallest encrypted entry (if any) to verify the archive password
+  // when a caller reads no encrypted entries directly.
+  verifyEncrypted(): void;
+}
+
+interface IndexedEntry { e: CDEntry; data: Buffer; aes?: { strength: number; method: number } }
+
+export function openZip(buf: Buffer, password?: string): ZipArchive {
   const { entries, start } = readCentralDirectory(buf);
   const files = entries.filter((e) => !e.name.endsWith("/"));
   // Admitted before anything is unpacked, on the sizes the directory declares; decompress holds each
@@ -260,43 +276,91 @@ export function readZip(buf: Buffer, password?: string): Map<string, Buffer> {
   // Two entries of one name would leave one of them unread, and which one is the zip writer's accident.
   // Names that differ in case only are one name on the file system ETS writes its archives on, which
   // does not tell case apart; the readers find entries in any case (knxproj.ts).
-  const names = new Map<string, string>();
+  const byLower = new Map<string, string>();
   for (const e of files) {
-    const other = names.get(e.name.toLowerCase());
+    const lower = e.name.toLowerCase();
+    const other = byLower.get(lower);
     if (other !== undefined) throw new KnxprojError("ARCHIVE_DUPLICATE_ENTRY", other === e.name ? `two entries are named ${e.name}; Busforge does not pick one` : `two entries are named ${other} and ${e.name}, one name in any case; Busforge does not pick one`);
-    names.set(e.name.toLowerCase(), e.name);
+    byLower.set(lower, e.name);
     if (e.size > ZIP_ENTRY_LIMIT) throw new KnxprojError("ARCHIVE_TOO_LARGE", `entry ${e.name} unpacks to ${e.size} bytes, over the ${ZIP_ENTRY_LIMIT}-byte limit per entry`);
     total += e.size;
   }
   if (total > ZIP_TOTAL_LIMIT) throw new KnxprojError("ARCHIVE_TOO_LARGE", `the archive unpacks to ${total} bytes, over the ${ZIP_TOTAL_LIMIT}-byte limit per archive`);
 
-  const out = new Map<string, Buffer>();
+  const byName = new Map<string, IndexedEntry>();
+  let smallestEncrypted: IndexedEntry | undefined;
   for (const e of entries) {
     // A directory entry's local header is checked like any other, though it unpacks to nothing.
     const { data, aes } = readLocal(buf, e, start);
     if (e.name.endsWith("/")) continue;
+    let isEncrypted = false;
     if (e.method === 99) {
       if (!aes) throw malformed(`AES entry ${e.name} has no AES extra field`);
       if (!password) throw new KnxprojError("PASSWORD_REQUIRED", "password required");
-      const plain = aesDecrypt(data, password, aes.strength);
-      out.set(e.name, decompress(plain, aes.method, e));
+      if (aes.strength !== 1 && aes.strength !== 2 && aes.strength !== 3) {
+        throw malformed(`AES key strength ${aes.strength} is none of 1, 2, 3`);
+      }
+      const saltLen = (aes.strength === 1 ? 16 : aes.strength === 2 ? 24 : 32) / 2;
+      if (data.length < saltLen + 2 + 10) {
+        throw malformed(`AES entry of ${data.length} bytes is shorter than its salt, check and authentication code`);
+      }
+      checkMethod(aes.method);
+      isEncrypted = true;
     } else if (e.flags & FLAG_ENCRYPTED) {
       // Strong encryption (bit 6) is PKWARE's certificate-based scheme, which no ETS version writes.
       if (e.flags & FLAG_STRONG_ENCRYPTION) throw new KnxprojError("ZIP_ENCRYPTION_UNSUPPORTED", `entry ${e.name} uses PKWARE strong encryption, which Busforge cannot decrypt`);
       if (!password) throw new KnxprojError("PASSWORD_REQUIRED", "password required");
+      checkMethod(e.method);
+      if (data.length < 12) throw malformed("encrypted entry shorter than its encryption header");
+      isEncrypted = true;
+    } else {
+      checkMethod(e.method);
+      if (e.method === 0 && data.length !== e.size) {
+        throw malformed(`stored entry ${e.name} holds ${data.length} bytes, its directory declares ${e.size}`);
+      }
+    }
+    const rec: IndexedEntry = { e, data, aes };
+    byName.set(e.name, rec);
+    if (isEncrypted && (!smallestEncrypted || e.size < smallestEncrypted.e.size)) smallestEncrypted = rec;
+  }
+
+  const unpack = ({ e, data, aes }: IndexedEntry): Buffer => {
+    if (e.method === 99) {
+      const plain = aesDecrypt(data, password!, aes!.strength);
+      return decompress(plain, aes!.method, e);
+    }
+    if (e.flags & FLAG_ENCRYPTED) {
       try {
-        out.set(e.name, zipCryptoEntry(e, data, password));
+        return zipCryptoEntry(e, data, password!);
       } catch (err) {
         // Only ASCII passwords are shown to open an ETS 4/5 archive. Which encoding ETS uses for other
         // characters is not established, so a failure with one does not show the password is wrong.
-        if (err instanceof KnxprojError && (err.code === "WRONG_PASSWORD" || err.code === "DECRYPT_FAILED") && Buffer.byteLength(password, "utf8") !== password.length) {
+        if (err instanceof KnxprojError && (err.code === "WRONG_PASSWORD" || err.code === "DECRYPT_FAILED") && Buffer.byteLength(password!, "utf8") !== password!.length) {
           throw new KnxprojError("ZIPCRYPTO_PASSWORD_ENCODING", "this ETS 4/5 project did not open with a password that has characters outside ASCII; how ETS encodes them is not established, so the password may still be right");
         }
         throw err;
       }
-    } else {
-      out.set(e.name, decompress(data, e.method, e));
     }
-  }
+    return decompress(data, e.method, e);
+  };
+
+  return {
+    names: () => [...byName.keys()],
+    entry: (path) => byLower.get(path.toLowerCase()),
+    entries: (place) => [...byLower].filter(([p]) => place.test(p)).map(([, n]) => n),
+    read: (name) => {
+      const rec = byName.get(name);
+      return rec ? unpack(rec) : undefined;
+    },
+    verifyEncrypted: () => {
+      if (smallestEncrypted) unpack(smallestEncrypted);
+    },
+  };
+}
+
+export function readZip(buf: Buffer, password?: string): Map<string, Buffer> {
+  const archive = openZip(buf, password);
+  const out = new Map<string, Buffer>();
+  for (const name of archive.names()) out.set(name, archive.read(name)!);
   return out;
 }

@@ -1,8 +1,8 @@
-import { extractAppPrograms, extractCatalogProducts, extractPictureBaggage } from "@busforge/project";
+import { openCatalogArchive, type CatalogArchive } from "@busforge/project";
 import { comObjectUniverse, MANUFACTURERS } from "@busforge/product";
-import { putAppProgram, putCatalogProduct, putCatalogBaggage, getCatalogBaggage, pictureType, listCatalogProducts, backfillCatalogFromDevices } from "../db/catalog.ts";
+import { ingestArchivePrograms, putCatalogProduct, getCatalogBaggage, pictureType, listCatalogProducts, backfillCatalogFromDevices } from "../db/catalog.ts";
 import { loadCatalogApp } from "../deviceservice.ts";
-import { checkBaggageSize } from "../db/baggage.ts";
+import { baggageBudget } from "../db/baggage.ts";
 import { json, err } from "../httputil.ts";
 import { errorCode } from "../errors.ts";
 import type { AppState } from "../app.ts";
@@ -17,8 +17,8 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
   // parameter visibility: the link-mapping step of "replace device" must offer
   // objects that only become visible once channel parameters are set (GA-preserve
   // semantics). Cost note: this parses the stored application XML, which can be
-  // huge (the OpenKNX RaumController is ~75 MB); loadCatalogApp caches the parse
-  // per process, so only the first request for a program pays it.
+  // huge (the OpenKNX RaumController is ~75 MB); loadCatalogApp caches recent parses
+  // in a bounded LRU (AppCache), so repeated calls for the active program hit cache.
   if (seg.length === 5 && seg[2] === "apps" && seg[4] === "comobjects" && req.method === "GET") {
     const app = loadCatalogApp(state, decodeURIComponent(seg[3]));
     if (!app) return err("APP_PROGRAM_MISSING", "application program not in catalog", 404);
@@ -58,26 +58,31 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // encrypted zip is refused in the catalogue's words, since the catalogue import takes no password.
     // Every other refusal of a zip keeps its own code, and so does product data that describe a Hardware2Program twice.
     const zip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b; // "PK"
-    let products: ReturnType<typeof extractCatalogProducts> = [];
-    try { products = extractCatalogProducts(bytes); } catch (e) {
+    let archive: CatalogArchive | null = null;
+    try { archive = openCatalogArchive(bytes); } catch (e) {
       const code = errorCode(e);
       if (code === "PASSWORD_REQUIRED" || code === "ZIP_ENCRYPTION_UNSUPPORTED") return err("CATALOG_ENCRYPTED", "the product database is encrypted; Busforge does not read an encrypted one");
-      if ((zip && code !== "INVALID_KNXPROJ") || code === "HARDWARE_PROGRAM_DUPLICATE") throw e;
-      products = [];
+      if ((zip && code !== "INVALID_KNXPROJ") || code === "HARDWARE_PROGRAM_DUPLICATE" || code === "CATALOG_MULTI_APP_XML") throw e;
+      archive = null;
     }
-    if (products.length === 0) return err("CATALOG_IMPORT_EMPTY", "no manufacturer products found in the archive");
-    const programs = extractAppPrograms(bytes, products.map((p) => p.appProgramId));
+    if (!archive || archive.products.length === 0) return err("CATALOG_IMPORT_EMPTY", "no manufacturer products found in the archive");
+    const presentPrograms = new Set(archive.products.map((p) => p.appProgramId).filter((pid) => archive!.hasAppProgram(pid)));
     // Only keep products whose application program is present, so every catalog
     // entry stays placeable, and the products that carry no application program.
-    const placeable = products.filter((p) => programs.has(p.appProgramId) || !p.hasApplication);
-    const pictures = extractPictureBaggage(bytes, programs);
-    checkBaggageSize([...pictures.values()].flatMap((m) => [...m.values()]).map((f) => ({ name: f.name, bytes: f.data.length })));
-    db.transaction(() => {
-      for (const [pid, xml] of programs) putAppProgram(db, pid, xml);
-      for (const [pid, files] of pictures) putCatalogBaggage(db, pid, files);
-      for (const p of placeable) putCatalogProduct(db, p, true);
-    })();
-    return json({ products: placeable.length, programs: programs.size }, 201);
+    const placeable = archive.products.filter((p) => presentPrograms.has(p.appProgramId) || !p.hasApplication);
+    const checkBudget = baggageBudget();
+    try {
+      db.transaction(() => {
+        ingestArchivePrograms(db, archive!, presentPrograms, checkBudget);
+        for (const p of placeable) putCatalogProduct(db, p, true);
+      })();
+    } catch (e) {
+      // Lazy zip decompression surfaces corrupt program or picture streams inside the transaction
+      // as INVALID_KNXPROJ; translate it here too so /api/catalog/import never leaks .knxproj wording.
+      if (errorCode(e) === "INVALID_KNXPROJ") return err("CATALOG_IMPORT_EMPTY", "no manufacturer products found in the archive");
+      throw e;
+    }
+    return json({ products: placeable.length, programs: presentPrograms.size }, 201);
   }
   return err("NOT_FOUND", "not found", 404);
 }

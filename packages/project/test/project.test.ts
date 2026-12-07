@@ -1,9 +1,10 @@
 import { test, expect, describe } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { readZip } from "../src/zip.ts";
+import { readZip, openZip } from "../src/zip.ts";
 import { parseProject, etsLoadedCompletely, etsNotDownloaded } from "../src/parse.ts";
-import { loadKnxproj, deriveWinzipPassword, extractAppPrograms, appProgramId, busInterfaceIndexes } from "../src/knxproj.ts";
+import { loadKnxproj, deriveWinzipPassword, extractAppPrograms, extractCatalogProducts, extractPictureBaggage, readBaggage, openKnxprojArchive, appProgramId, busInterfaceIndexes } from "../src/knxproj.ts";
+import { zipOf } from "./ziputil.ts";
 
 const fix = (n: string) => readFileSync(join(import.meta.dir, "fixtures", n));
 const xml0 = readFileSync(join(import.meta.dir, "fixtures", "sample-0.xml"), "utf8");
@@ -315,5 +316,42 @@ describe("extractAppPrograms (catalog ingest)", () => {
 
     // repeating an id does not duplicate the entry (reads the zip once)
     expect(extractAppPrograms(bytes, [...ids, ...ids]).size).toBe(1);
+  });
+});
+
+describe("openZip and openKnxprojArchive (single-pass lazy reads)", () => {
+  test("openZip inflates only the entries that are read", () => {
+    const archive = openZip(zipOf([
+      { name: "ok.txt", data: Buffer.from("hello") },
+      { name: "corrupt.bin", data: Buffer.from([0xff, 0xff, 0xff, 0xff]), method: 8, size: 10 },
+    ]));
+    expect(archive.entry("OK.TXT")).toBe("ok.txt");
+    expect(archive.read("ok.txt")?.toString()).toBe("hello");
+    expect(() => archive.read("corrupt.bin")).toThrow(/does not inflate/);
+  });
+
+  test("openKnxprojArchive matches the multi-pass helpers on an encrypted project", () => {
+    const bytes = fix("sample-config.knxproj");
+    const archive = openKnxprojArchive(bytes, "tester12", "x");
+    expect(archive.project).toEqual(loadKnxproj(bytes, "tester12", "x"));
+    expect(archive.products).toEqual(extractCatalogProducts(bytes));
+    expect(archive.hasAppProgram("M-TEST_A-1")).toBe(true);
+    expect(archive.hasAppProgram("M-TEST_A-999")).toBe(false);
+    expect(archive.readAppProgram("M-TEST_A-1")).toBe(extractAppPrograms(bytes, ["M-TEST_A-1"]).get("M-TEST_A-1"));
+    expect(archive.readBaggage()).toEqual(readBaggage(bytes, "tester12"));
+  });
+
+  test("openZip rejects unsupported compression methods and stored-size mismatches upfront", () => {
+    expect(() => openZip(zipOf([{ name: "x.txt", data: Buffer.from("abc"), method: 99 as never, size: 3 }]))).toThrow(/AES extra field/);
+    expect(() => openZip(zipOf([{ name: "x.txt", data: Buffer.from("abc"), method: 12, size: 3 }]))).toThrow(/unsupported compression method 12/);
+    expect(() => openZip(zipOf([{ name: "x.txt", data: Buffer.from("abc"), method: 0, size: 4 }]))).toThrow(/holds 3 bytes, its directory declares 4/);
+  });
+
+  test("corrupt Baggages.xml deflate stream is refused rather than treated as missing pictures", () => {
+    const zip = zipOf([
+      { name: "M-0083/Baggages.xml", data: Buffer.from([0xff, 0xff, 0xff, 0xff]), method: 8, size: 20 },
+    ]);
+    const xml = '<ApplicationProgram><Static><ParameterTypes><ParameterType Id="M-0083_A-1_PT-1"><TypePicture RefId="M-0083_BG--x.2Epng"/></ParameterType></ParameterTypes></Static></ApplicationProgram>';
+    expect(() => extractPictureBaggage(zip, new Map([["M-0083_A-1", xml]]))).toThrow(/does not inflate/);
   });
 });

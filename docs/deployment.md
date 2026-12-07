@@ -197,6 +197,20 @@ Nothing else is exposed. Outbound, the container reaches a KNXnet/IP interface o
 | `BUSFORGE_MASTER_KEY` | unset | The instance master key: **32 random bytes** as hex or base64. Not a passphrase, no key derivation is applied |
 | `TZ` | container default | Timestamps in the UI and logs |
 
+### Memory
+
+Idle, the server uses around 100 MB of RSS. Peak memory is set by parsing a manufacturer
+application-program XML when a device is opened, read back or programmed: the XML tree and the
+parsed configuration expand well beyond the raw XML size, and Bun's runtime retains peak pages
+until the kernel or garbage collector reclaims them. Parsed application programs are kept in a
+bounded LRU cache (at most 8 programs and 32 MiB of source XML, always keeping the most recently
+used one), so switching between devices does not grow the cache without limit.
+
+Give the container at least **2 GB of RAM** for typical projects, and **4 GB** if your project
+includes very large application programs (for example OpenKNX modules whose XML reaches ~75 MB,
+where a single parse peaks above 1 GB) or if you run with a hard container memory limit and no
+swap.
+
 ### State and the master key
 
 Everything persistent lives under `/app/apps/server/data` inside the container: the SQLite

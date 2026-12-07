@@ -2,7 +2,6 @@ import { evidenceBundle } from "./compatibility.ts";
 import { join, resolve } from "node:path";
 import { mkdirSync, existsSync } from "node:fs";
 import type { Database } from "bun:sqlite";
-import type { AppConfig } from "@busforge/product";
 import { Bus } from "./bus.ts";
 import { openDb } from "./db/schema.ts";
 import { insertTelegram } from "./db/telegrams.ts";
@@ -23,6 +22,7 @@ import * as spaceRoutes from "./routes/spaces.ts";
 import * as deviceRoutes from "./routes/devices.ts";
 import * as deviceOpRoutes from "./routes/deviceops.ts";
 import { DiagnosticStore } from "./collect.ts";
+import { AppCache } from "./appcache.ts";
 
 // Re-exported for tests and any callers that still import these from app.ts;
 // their home is the service layer (deviceservice.ts).
@@ -39,9 +39,9 @@ export interface AppState {
   // One physical interface, so bus operations (read/flash) run serially through
   // this queue instead of rejecting each other; it also surfaces their progress.
   queue: TaskQueue;
-  // Parsed application programs cached per application-program id; catalog entries
-  // are immutable manufacturer data, so this never needs invalidation within a run.
-  appCache: Map<string, AppConfig>;
+  // Parsed application programs cached per application-program id (bounded LRU; catalog
+  // entries are immutable manufacturer data, so entries only ever leave via eviction).
+  appCache: AppCache;
   // Diagnostic packages of finished collect jobs, in memory only (collect.ts).
   diagnostics: DiagnosticStore;
 }
@@ -92,7 +92,7 @@ export function createState(opts?: { dbPath?: string; dataDir?: string; now?: ()
   const masterKey = getMasterKey(dataDir);
   closeUnfinishedTasks(db, now());
   const queue = new TaskQueue(now, (run) => bus.withExclusiveOperation(run), new SqliteTaskStore(db));
-  return { db, bus, dataDir, masterKey, now, appCache: new Map(), queue, diagnostics: new DiagnosticStore(now) };
+  return { db, bus, dataDir, masterKey, now, appCache: new AppCache(), queue, diagnostics: new DiagnosticStore(now) };
 }
 
 // The /api/projects/* route modules, dispatched in order. Their route patterns are

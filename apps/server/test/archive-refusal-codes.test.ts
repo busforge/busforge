@@ -117,6 +117,13 @@ describe("the catalogue import's own refusals", () => {
     ["a file that starts like a zip and is none", Buffer.from("PKnot a zip")],
     ["a document that does not parse", Buffer.from("<KNX><<<")],
     ["a zip without manufacturer products", storeZip({ "readme.txt": "hi" })],
+    [
+      "a .knxprod whose application program deflate stream is corrupt",
+      zipOf([
+        entry(`${M}/Hardware.xml`, hardware.replace('HasApplicationProgram="false"', 'HasApplicationProgram="true"').replace(`<Hardware2Program Id="${M}_H-1-1_HP" MediumTypes="MT-0"/>`, `<Hardware2Program Id="${M}_H-1-1_HP" MediumTypes="MT-0"><ApplicationProgramRef RefId="${M}_A-1"/></Hardware2Program>`)),
+        { name: `${M}/${M}_A-1.xml`, data: Buffer.from([0xff, 0xff, 0xff, 0xff]), method: 8, size: 10 },
+      ]),
+    ],
   ] as const) {
     test(`${what} is CATALOG_IMPORT_EMPTY`, async () => {
       expect(await codeOf("/api/catalog/import", bytes, "x.knxprod")).toEqual({ status: 400, code: "CATALOG_IMPORT_EMPTY" });

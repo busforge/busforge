@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { loadKnxproj, extractAppPrograms, extractCatalogProducts, extractPictureBaggage, type CatalogProduct } from "@busforge/project";
+import { openKnxprojArchive, type CatalogProduct } from "@busforge/project";
 import { insertProject, createProject, listProjects, getProject, deleteProject, renameProject, projectExists, setProjectConnection, countSpacesByType, listDeviceAppProgramIds, importSourceOf, setProjectSource } from "../db/projects.ts";
 import { getConnection } from "../db/connections.ts";
 import { listSnapshots, createSnapshot, restoreSnapshot, deleteSnapshot } from "../db/snapshots.ts";
-import { putAppProgram, putCatalogProduct, putCatalogBaggage, gcAppPrograms } from "../db/catalog.ts";
-import { putBaggage, readCheckedBaggage, checkBaggageSize } from "../db/baggage.ts";
+import { ingestArchivePrograms, putCatalogProduct, gcAppPrograms } from "../db/catalog.ts";
+import { putBaggage, readCheckedBaggageFrom, baggageBudget } from "../db/baggage.ts";
 import { exportProject } from "../db/exportProject.ts";
 import { exportKeyring } from "../db/keyringExport.ts";
 import { importProjectExport, validateExport, busforgeGaps } from "../db/importProject.ts";
@@ -50,18 +50,18 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     const password = text(form.get("password")) || undefined; // trim to match /analyze, else a previewed file fails on import
     const name = (file instanceof File ? file.name : "project").replace(/\.knxproj$/i, "");
     const bytes = Buffer.from(await file.arrayBuffer());
-    const project = loadKnxproj(bytes, password, name);
-    // Extract the referenced application programs up front (pure, reads the zip),
-    // so a bad archive fails before anything is written to disk or the DB.
-    const programs = extractAppPrograms(bytes, project.devices.map((d) => d.appProgramId));
+    const archive = openKnxprojArchive(bytes, password, name);
+    const { project, products } = archive;
+    // Referenced application programs that exist in the archive, checked from the zip directory
+    // before inflating any XML; each program is inflated and stored one at a time inside the
+    // transaction so a large project never holds all uncompressed application XMLs in memory at once.
+    const presentPrograms = new Set(project.devices.map((d) => d.appProgramId).filter((pid) => archive.hasAppProgram(pid)));
     // Catalog product metadata for browsing/placing devices later. Keep only the
     // products whose program we actually stored, so every catalog entry is placeable,
     // and the products that carry no application program at all.
-    const products = extractCatalogProducts(bytes);
     const used = new Set(project.devices.map((d) => d.appRef));
-    const catalog = products.filter((p) => programs.has(p.appProgramId) || (!p.hasApplication && used.has(p.appRef)));
+    const catalog = products.filter((p) => presentPrograms.has(p.appProgramId) || (!p.hasApplication && used.has(p.appRef)));
     const withoutApplication = applicationless(products);
-    const pictures = extractPictureBaggage(bytes, programs);
 
     const id = randomUUID();
     // DCA baggage (BinaryData/UserFiles, e.g. a DALI gateway's backup-store): the
@@ -71,21 +71,19 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // view (and export/re-import propagated the loss). The gap rides in the import
     // result next to the other importGaps. Flattened name keeps the device-id
     // prefix the baggage endpoint filters on.
-    const { baggage, baggageUnreadable } = readCheckedBaggage(bytes, password);
     // The embedded-file limits hold for the DCA baggage and the product images together.
-    checkBaggageSize([...[...pictures.values()].flatMap((m) => [...m.values()]).map((f) => ({ name: f.name, bytes: f.data.length })),
-      ...[...baggage].map(([bname, buf]) => ({ name: bname, bytes: buf.length }))]);
+    const checkBudget = baggageBudget();
+    const { baggage, baggageUnreadable } = readCheckedBaggageFrom(() => archive.readBaggage(), checkBudget);
 
     // Everything is stored in the DB; no project files are written at import. The
     // raw .knxproj is not kept (app programs live in the catalog, baggage in the
     // DB), only its name, hash and size (the source_* columns), so an import is one
-    // atomic transaction with nothing to clean up on failure. The legacy on-disk
-    // path column source_file stays empty.
+    // atomic transaction with nothing to clean up on failure (including BAGGAGE_TOO_LARGE
+    // or a corrupt program entry). The legacy on-disk path column source_file stays empty.
     db.transaction(() => {
       insertProject(db, id, project, "", state.now(), withoutApplication, withPeiProgram(products));
       setProjectSource(db, id, importSourceOf("knxproj", file instanceof File ? file.name : "project.knxproj", bytes));
-      for (const [pid, xml] of programs) putAppProgram(db, pid, xml);
-      for (const [pid, files] of pictures) putCatalogBaggage(db, pid, files);
+      ingestArchivePrograms(db, archive, presentPrograms, checkBudget);
       for (const p of catalog) putCatalogProduct(db, p);
       for (const [bname, buf] of baggage) putBaggage(db, id, bname.replace(/[/\\]/g, "__"), buf);
       // KNX Data Secure tool keys, sealed under the instance master key. Only
@@ -108,7 +106,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // the archive (they import as un-configurable husks) and group-address links that
     // referenced an address not in the tree (silently lost). The count alone is no
     // longer the only success signal.
-    return json({ id, name: project.name, deviceCount: project.devices.length, gaCount: project.groupAddresses.length, ...importGaps(project, programs, withoutApplication), baggageUnreadable });
+    return json({ id, name: project.name, deviceCount: project.devices.length, gaCount: project.groupAddresses.length, ...importGaps(project, presentPrograms, withoutApplication), baggageUnreadable });
   }
 
   // /api/projects/analyze  (POST: parse a file's metadata for an import preview,
@@ -123,14 +121,15 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b; // "PK"
     if (isZip) {
       const name = (file instanceof File ? file.name : "project").replace(/\.knxproj$/i, "");
-      const project = loadKnxproj(bytes, password, name);
+      const archive = openKnxprojArchive(bytes, password, name);
+      const { project, products } = archive;
       // Run the same program/link resolution the real import does, so the preview's
       // gaps match what import will actually produce (no clean-looking false promise).
-      const programs = extractAppPrograms(bytes, project.devices.map((d) => d.appProgramId));
-      const { baggageUnreadable } = readCheckedBaggage(bytes, password);
+      const presentPrograms = new Set(project.devices.map((d) => d.appProgramId).filter((pid) => archive.hasAppProgram(pid)));
+      const { baggageUnreadable } = readCheckedBaggageFrom(() => archive.readBaggage());
       // Each com-object behind the link counts, for the preview to list (`lang`: the catalogue texts' language).
-      const droppedLinks = previewDroppedLinks(state, project, programs, text(form.get("lang")) || undefined);
-      return json({ kind: "knxproj", name: project.name, deviceCount: project.devices.length, gaCount: project.groupAddresses.length, snapshotCount: 0, ...countSpacesByType(project.locations), modifiedAt: null, ...importGaps(project, programs, applicationless(extractCatalogProducts(bytes))), droppedLinks, baggageUnreadable });
+      const droppedLinks = previewDroppedLinks(state, project, (pid) => archive.readAppProgram(pid), text(form.get("lang")) || undefined);
+      return json({ kind: "knxproj", name: project.name, deviceCount: project.devices.length, gaCount: project.groupAddresses.length, snapshotCount: 0, ...countSpacesByType(project.locations), modifiedAt: null, ...importGaps(project, presentPrograms, applicationless(products)), droppedLinks, baggageUnreadable });
     }
     const data = await unpackBusforge(bytes, password); // throws a coded ApiError (encrypted/wrong-password/invalid)
     validateExport(data);

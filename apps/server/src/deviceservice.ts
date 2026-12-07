@@ -248,7 +248,7 @@ export function lookupAppXml(state: AppState, projectId: string, appProgramId: s
 // instances the device no longer has.
 // A device whose product carries no application program (`withoutApplication`, by Hardware2Program id)
 // lacks nothing.
-export function importGaps(project: Project, programs: Map<string, string>, withoutApplication: ReadonlySet<string> = new Set()): { devicesWithoutProgram: { ia: string; name: string }[]; unresolvedLinks: number; malformedDevices: number; unresolvedSenders: number; secureDevicesWithoutSerial: number; secretsNotImported: number; skippedInstallations: number; unassignedDevices: number; linksWithoutSender: number; staleModuleLinks: number } {
+export function importGaps(project: Project, programs: ReadonlySet<string> | ReadonlyMap<string, string>, withoutApplication: ReadonlySet<string> = new Set()): { devicesWithoutProgram: { ia: string; name: string }[]; unresolvedLinks: number; malformedDevices: number; unresolvedSenders: number; secureDevicesWithoutSerial: number; secretsNotImported: number; skippedInstallations: number; unassignedDevices: number; linksWithoutSender: number; staleModuleLinks: number } {
   const devicesWithoutProgram = project.devices
     .filter((d) => !programs.has(d.appProgramId) && !withoutApplication.has(d.appRef))
     .map((d) => ({ ia: d.ia, name: d.name }));
@@ -265,7 +265,7 @@ export function loadApp(state: AppState, projectId: string, deviceId: string): A
     const xml = resolveAppXml(state, projectId, cacheKey);
     if (!xml) return null;
     app = parseAppConfig(xml);
-    state.appCache.set(cacheKey, app);
+    state.appCache.set(cacheKey, app, Buffer.byteLength(xml));
   }
   return app;
 }
@@ -273,15 +273,14 @@ export function loadApp(state: AppState, projectId: string, deviceId: string): A
 // Load and cache a catalog application program by its program id, with no device or
 // project involved (the catalog is global). The XML of a large application runs to
 // tens of MB (the OpenKNX RaumController is ~75 MB) and parseAppConfig walks all of
-// it, so the parse happens at most once per process per program; every later call is
-// a cache hit.
+// it, so recent parses stay in state.appCache (a bounded LRU) while active.
 export function loadCatalogApp(state: AppState, programId: string): AppConfig | null {
   let app = state.appCache.get(programId);
   if (!app) {
     const xml = getAppProgram(state.db, programId);
     if (!xml) return null;
     app = parseAppConfig(xml);
-    state.appCache.set(programId, app);
+    state.appCache.set(programId, app, Buffer.byteLength(xml));
   }
   return app;
 }
@@ -733,14 +732,17 @@ function droppedLinkViews(links: DroppedLink[], deviceOf: (deviceId: string) => 
 
 // The dropped links of a parsed project file, for the import preview: each device's application from the
 // file's programs (each parsed once), its values and module instances from the file.
-export function previewDroppedLinks(state: AppState, project: Project, programs: Map<string, string>, lang?: string): DroppedLinkView[] {
+export function previewDroppedLinks(state: AppState, project: Project, programs: ReadonlyMap<string, string> | ((pid: string) => string | undefined), lang?: string): DroppedLinkView[] {
   const gas = new Map(project.groupAddresses.map((g) => [g.raw, g]));
   const apps = new Map<string, AppConfig | null>();
+  const readXml = typeof programs === "function" ? programs : (pid: string) => programs.get(pid);
   const appOf = (pid: string): AppConfig | null => {
     let app = apps.get(pid);
     if (app === undefined) {
-      const xml = programs.get(pid);
-      app = state.appCache.get(pid) ?? (xml ? parseAppConfig(xml) : null);
+      app = state.appCache.get(pid) ?? (() => {
+        const xml = readXml(pid);
+        return xml ? parseAppConfig(xml) : null;
+      })();
       apps.set(pid, app);
     }
     return app;

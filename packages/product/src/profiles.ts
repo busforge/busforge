@@ -998,7 +998,7 @@ export interface WriteGate { signal?: AbortSignal; beforeWrite?: () => void }
 
 export interface ParamFlashCtx extends WriteGate {
   deviceId: string; // used in backup file names
-  appXml: string;
+  appXml?: string;
   params: Map<string, string>;
   // The programmed baseline: the parameter set the device was last programmed with, hence the
   // one its (kept-from-device) com-object table was compiled for. REQUIRED, not optional: a
@@ -1033,7 +1033,7 @@ export interface ParamFlashCtx extends WriteGate {
 export interface FullDownloadCtx extends WriteGate {
   deviceId: string;
   ia: string; // the device's individual address; the System 7 address table stores it, so the plan needs it
-  appXml: string;
+  appXml?: string;
   params: Map<string, string>;
   links: ComObjectLink[];
   moduleInstances?: ModuleInstance[];
@@ -1106,7 +1106,7 @@ export interface GaFlashCtx extends WriteGate {
 export interface StructureFlashCtx extends WriteGate {
   deviceId: string;
   ia: string;
-  appXml: string;
+  appXml?: string;
   params: Map<string, string>;
   // The programmed baseline: on System 7 a parameter active there and not in `params` goes back to its
   // template value (absoluteStructuralImages). Required, like ParamFlashCtx.baseParams.

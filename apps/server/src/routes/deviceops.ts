@@ -12,7 +12,7 @@ import { getGroupKeys } from "../db/groupKeys.ts";
 import { sendersByGroup, nextSendSequence } from "../db/groupSenders.ts";
 import { decodeCertificate, groupValueRead, secureEncode, SCF, SECURE_APDU_OVERHEAD, numToIa, numToGa, toolSequenceNow } from "@busforge/knx";
 import { flashDeviceParameters, flashDeviceGroupAddresses, flashDeviceStructure, downloadDeviceFull, secureTablesUnsupported, readDeviceState, secureIdentify, activateDevice, classify, assignDeviceAddress, readDevicesInProgMode, locateDevice, type FlashResult } from "../deviceprofile.ts";
-import { untestedStatus, missingApplication, loadApp, resolveAppXml, resolveDeviceLinks, resolveComObjOverrides, resolveComObjOverrideBase, changedComObjNumbers, deviceConfigRefs, readbackLinkBase, unwrittenParamRefs, paramValueSame, lookupAppXml, secureCredsFor, securityTablesWithFingerprint, setSecurityBase } from "../deviceservice.ts";
+import { untestedStatus, missingApplication, loadApp, resolveDeviceLinks, resolveComObjOverrides, resolveComObjOverrideBase, changedComObjNumbers, deviceConfigRefs, readbackLinkBase, unwrittenParamRefs, paramValueSame, lookupAppXml, secureCredsFor, securityTablesWithFingerprint, setSecurityBase } from "../deviceservice.ts";
 import { ApiError } from "../errors.ts";
 import { runCollection } from "../collect.ts";
 import { CancelledError, type CommitFn, type ProgressFn, type TaskMeta } from "../taskqueue.ts";
@@ -77,21 +77,21 @@ export async function distinguishable(app: AppConfig, values: Map<string, string
 }
 
 // The shared preamble of the on-bus device operations (read-back / flash /
-// flash-ga): resolve the device, require a ready bus connection, resolve the
-// application XML. Codes, messages, statuses and their precedence are the
+// flash-ga): resolve the device, require a ready bus connection, load the
+// cached parsed application. Codes, messages, statuses and their precedence are the
 // routes' locked contract; the per-route capability guard stays in each route
 // because the checked capability and the refusal code differ. The device comes with
 // the KNXnet/IP settings the project holds for it (knxIpRefusals).
 type FlashDevice = NonNullable<ReturnType<typeof getDeviceForFlash>> & { knxIp: ReturnType<typeof getDeviceKnxIp> };
-function busOpPreamble(state: AppState, projectId: string, deviceId: string): { dev: FlashDevice; conn: Connection; appXml: string } {
+function busOpPreamble(state: AppState, projectId: string, deviceId: string): { dev: FlashDevice; conn: Connection; app: AppConfig } {
   const found = getDeviceForFlash(state.db, projectId, deviceId);
   if (!found) throw new ApiError("DEVICE_NOT_FOUND", "device not found", 404);
   const dev = { ...found, knxIp: getDeviceKnxIp(state.db, projectId, deviceId) };
   const conn = getProjectConnection(state.db, projectId);
   if (!isConnectionReady(conn)) throw new ApiError("INTERFACE_NOT_SET", "configure a bus connection first");
-  const appXml = resolveAppXml(state, projectId, dev.appProgramId);
-  if (!appXml) throw missingApplication(state.db, projectId, deviceId);
-  return { dev, conn, appXml };
+  const app = loadApp(state, projectId, deviceId);
+  if (!app) throw missingApplication(state.db, projectId, deviceId);
+  return { dev, conn, app };
 }
 
 // A surgical flash writes only what differs from the programmed baseline. A device nothing from this
@@ -238,7 +238,7 @@ export function memorylessKnown(db: Database, projectId: string, deviceId: strin
 // result adopts the parameter and the link baseline, as the full download does.
 function structuralFlash(
   state: AppState, url: URL, projectId: string, deviceId: string,
-  dev: NonNullable<ReturnType<typeof getDeviceForFlash>>, conn: Connection, appXml: string,
+  dev: NonNullable<ReturnType<typeof getDeviceForFlash>>, conn: Connection, app: AppConfig,
 ): Response | Promise<Response> {
   const { db } = state;
   const resolved = resolveDeviceLinks(state, projectId, deviceId);
@@ -260,11 +260,11 @@ function structuralFlash(
       const tables = securityTablesWithFingerprint(state, projectId, deviceId, resolved.links, dev.ia);
       fingerprint = tables.fingerprint;
       return flashDeviceStructure({
-        projectId, deviceId, ia: dev.ia, appXml,
+        projectId, deviceId, ia: dev.ia, app,
         connection: conn, dataDir: state.dataDir, ...tables.ctx,
         params, baseParams, links: resolved.links, moduleInstances: modules, comObjectOverrides, comObjectOverrideBase,
         stampRecord: getImageStamps(db, projectId, deviceId),
-        memorylessKnown: memorylessKnown(db, projectId, deviceId, dev.configFromEts, loadApp(state, projectId, deviceId), params, modules),
+        memorylessKnown: memorylessKnown(db, projectId, deviceId, dev.configFromEts, app, params, modules),
         dryRun: dry, onProgress: progress, ...gate,
       });
     }, commit, (result) => {
@@ -384,9 +384,8 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
   // `compareHidden: true` adds `hiddenDiffer` where the family's read compares it (DeviceReadback.hiddenDiffer).
   if (seg.length === 6 && seg[3] === "devices" && seg[5] === "read-back" && req.method === "POST") {
     const deviceId = decodeURIComponent(seg[4]);
-    const { dev, conn, appXml } = busOpPreamble(state, id, deviceId);
+    const { dev, conn, app: parsedApp } = busOpPreamble(state, id, deviceId);
     const body = (await req.json().catch(() => ({}))) as { assume?: unknown; compareHidden?: unknown };
-    const parsedApp = parseAppConfig(appXml);
     const modules = getDeviceModules(db, id, deviceId);
     const assumed = assumedValues(parsedApp, body.assume, () => (modules.length || !parsedApp.hasModules ? modules : resolveModuleInstances(parsedApp, getDeviceParams(db, id, deviceId))));
     if (body.compareHidden !== undefined && typeof body.compareHidden !== "boolean") return err("READBACK_COMPARE_HIDDEN_INVALID", "compareHidden must be true or false");
@@ -415,7 +414,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
           return out;
         };
         const read = await readDeviceState({
-          ia: dev.ia, appXml, deviceId, holds: assumed.length > 0 || dev.neverProgrammed, comObjectOverrides: resolveComObjOverrides(state, id, deviceId),
+          ia: dev.ia, app: parsedApp, deviceId, holds: assumed.length > 0 || dev.neverProgrammed, comObjectOverrides: resolveComObjOverrides(state, id, deviceId),
           comObjectOverrideBaseRows: getDeviceComObjOverrideBase(db, id, deviceId),
           connection: conn, secure: secureCredsFor(state, id, deviceId),
           liveParams: withAssumed(live), baseParams: withAssumed(base),
@@ -445,10 +444,9 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
         // named. Decided before anything is stored.
         const unproven: string[] = [];
         if (assumed.length) {
-          const app = parseAppConfig(appXml);
           const values = withAssumed(read.paramBase);
-          const instances = modules.length ? modules : (app.hasModules ? resolveModuleInstances(app, values) : []);
-          for (const a of assumed) if (!(await distinguishable(app, values, a.refId, instances, read.comObjOverrideBase !== undefined))) unproven.push(a.refId);
+          const instances = modules.length ? modules : (parsedApp.hasModules ? resolveModuleInstances(parsedApp, values) : []);
+          for (const a of assumed) if (!(await distinguishable(parsedApp, values, a.refId, instances, read.comObjOverrideBase !== undefined))) unproven.push(a.refId);
         }
         // The check above yields; a cancel accepted meanwhile leaves the baselines as they were.
         if (signal.aborted) throw new CancelledError();
@@ -503,11 +501,16 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // The project's application program places the M112 parameter segments and decides how memory past
     // 0xFFFF is reached. Looked up without writing the catalog; one Busforge cannot parse is a reason in
     // the package, not a refusal of the collection.
-    const appXml = lookupAppXml(state, id, dev.appProgramId)?.xml ?? null;
     let app: CollectApp | null = null;
-    if (appXml) {
-      try { app = collectApp(parseAppConfig(appXml)); }
-      catch (e) { app = { unavailable: `${(e as { code?: string }).code ?? "unparseable"}: ${e instanceof Error ? e.message : String(e)}` }; }
+    const cachedApp = dev.appProgramId ? state.appCache.get(dev.appProgramId) : undefined;
+    if (cachedApp) {
+      app = collectApp(cachedApp);
+    } else {
+      const appXml = lookupAppXml(state, id, dev.appProgramId)?.xml ?? null;
+      if (appXml) {
+        try { app = collectApp(parseAppConfig(appXml)); }
+        catch (e) { app = { unavailable: `${(e as { code?: string }).code ?? "unparseable"}: ${e instanceof Error ? e.message : String(e)}` }; }
+      }
     }
     // The job starts only after submit has returned, so the id is set by then.
     let taskId = "";
@@ -685,10 +688,9 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
 
   if (seg.length === 6 && seg[3] === "devices" && seg[5] === "flash-ga" && req.method === "POST") {
     const deviceId = decodeURIComponent(seg[4]);
-    const { dev, conn, appXml: gaAppXml } = busOpPreamble(state, id, deviceId);
-    const gaFamilyApp = loadApp(state, id, deviceId);
-    refuseNeverProgrammed(dev, gaFamilyApp);
-    const gaEndsNever = dev.neverProgrammed && !canDownloadFull(gaFamilyApp, dev) && !keepsParams(gaFamilyApp);
+    const { dev, conn, app: gaApp } = busOpPreamble(state, id, deviceId);
+    refuseNeverProgrammed(dev, gaApp);
+    const gaEndsNever = dev.neverProgrammed && !canDownloadFull(gaApp, dev) && !keepsParams(gaApp);
     const resolved = resolveDeviceLinks(state, id, deviceId);
     const submittedLinks = getDeviceLinks(db, id, deviceId);
     if (!resolved) return err("APP_PROGRAM_MISSING", "application program not found in project", 404);
@@ -699,8 +701,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // System 7 (MV-0705) yes (both hardware-verified), recognised-but-unsupported families no.
     // The capability guards the flash path so a model we cannot program never corrupts the
     // device's tables while reporting success.
-    const gaApp = loadApp(state, id, deviceId);
-    if (gaApp && !classify(gaApp).capabilities().flashLinks) {
+    if (!classify(gaApp).capabilities().flashLinks) {
       // A WRITE-capability refusal, not the read-side GROUP_TABLE_UNREADABLE: the application declares
       // a step the flash cannot execute on the tables it writes (its own code), or the family is
       // recognised but not implemented (UnsupportedProfile).
@@ -723,7 +724,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // If wiring these links would leave the device's kept-from-device com-object table stale, the
     // structural flash writes it (or the full download, or a refusal). Pre-enqueue.
     const gaStale = comObjectTableGuard(gaApp, gaBase, gaParams, gaModules, secureCredsFor(state, id, deviceId) !== undefined, dev);
-    if (gaStale === "structural") return structuralFlash(state, url, id, deviceId, dev, conn, gaAppXml);
+    if (gaStale === "structural") return structuralFlash(state, url, id, deviceId, dev, conn, gaApp);
     if (gaStale !== "surgical") return gaStale;
     let gaFingerprint: string | null = null;
     return programOrPreview(state,
@@ -734,7 +735,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
         const tables = securityTablesWithFingerprint(state, id, deviceId, resolved.links, dev.ia);
         gaFingerprint = tables.fingerprint;
         return flashDeviceGroupAddresses({
-          projectId: id, deviceId, ia: dev.ia, appXml: gaAppXml, links: resolved.links,
+          projectId: id, deviceId, ia: dev.ia, app: gaApp, links: resolved.links,
           params: gaParams, baseParams: gaBase, moduleInstances: gaModules, comObjectOverrides: gaOverrides, comObjectFlagChanges: gaFlagChanges,
           comObjectOverrideBase: gaOverrideBase,
           connection: conn, dataDir: state.dataDir, ...tables.ctx,
@@ -766,10 +767,9 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
   if (seg.length === 6 && seg[3] === "devices" && seg[5] === "download" && req.method === "POST") {
     const deviceId = decodeURIComponent(seg[4]);
     if (getDeviceForFlash(db, id, deviceId)?.peiProgram) return err(HARDWARE_PEI_PROGRAM_REFUSAL.code, HARDWARE_PEI_PROGRAM_REFUSAL.message);
-    const { dev, conn, appXml } = busOpPreamble(state, id, deviceId);
-    const app = loadApp(state, id, deviceId);
-    const knxIpWhy = app ? knxIpRefusals(app, dev.knxIp).fullDownload : undefined;
-    if (app && !classify(app).capabilities().fullDownload) {
+    const { dev, conn, app } = busOpPreamble(state, id, deviceId);
+    const knxIpWhy = knxIpRefusals(app, dev.knxIp).fullDownload;
+    if (!classify(app).capabilities().fullDownload) {
       const why = classify(app).operationRefusals().fullDownload ?? knxIpWhy;
       if (why) return err(why.code, why.message);
       return err("FULL_DOWNLOAD_UNSUPPORTED", "commissioning this device's memory model from scratch is not supported yet");
@@ -790,7 +790,7 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
         const tables = securityTablesWithFingerprint(state, id, deviceId, resolved.links, dev.ia);
         dlFingerprint = tables.fingerprint;
         return downloadDeviceFull({
-          projectId: id, deviceId, ia: dev.ia, appXml,
+          projectId: id, deviceId, ia: dev.ia, app,
           connection: conn, dataDir: state.dataDir, ...tables.ctx,
           params: dlParams, links: resolved.links, moduleInstances: dlModules, comObjectOverrides: dlOverrides,
           ...knxIpOf(db, id, deviceId, dev.ia),
@@ -812,15 +812,14 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
   // /api/projects/:id/devices/:deviceId/flash?dry=1  -> program the parameter segment
   if (seg.length === 6 && seg[3] === "devices" && seg[5] === "flash" && req.method === "POST") {
     const deviceId = decodeURIComponent(seg[4]);
-    const { dev, conn, appXml } = busOpPreamble(state, id, deviceId);
+    const { dev, conn, app: flApp } = busOpPreamble(state, id, deviceId);
     // Refuse an unsupported device up front (mirrors flash-ga), so we don't create a snapshot
     // and connect the bus just to have the profile throw.
-    const flApp = loadApp(state, id, deviceId);
-    const hardware = flApp ? hardwareRefusals(flApp, dev).flashParams : undefined;
+    const hardware = hardwareRefusals(flApp, dev).flashParams;
     if (hardware) return err(hardware.code, hardware.message);
     refuseNeverProgrammed(dev, flApp);
     const paramsEndNever = dev.neverProgrammed && !canDownloadFull(flApp, dev);
-    if (flApp && !classify(flApp).capabilities().flashParams) {
+    if (!classify(flApp).capabilities().flashParams) {
       const why = classify(flApp).operationRefusals().flashParams;
       return why ? err(why.code, why.message) : err("DEVICE_FAMILY_UNSUPPORTED", "this device's family does not support parameter programming yet");
     }
@@ -840,17 +839,17 @@ export async function handle(req: Request, url: URL, seg: string[], state: AppSt
     // parameter flash would leave its kept-from-device com-object table stale. Promote to a full
     // download where the family can commission, else refuse. Pre-enqueue: no snapshot, no bus.
     const flStale = comObjectTableGuard(flApp, flashBase, flashParams, flashModules, secure !== undefined, dev);
-    if (flStale === "structural") return structuralFlash(state, url, id, deviceId, dev, conn, appXml);
+    if (flStale === "structural") return structuralFlash(state, url, id, deviceId, dev, conn, flApp);
     if (flStale !== "surgical") return flStale;
     // A System 1 parameter download is the full download, the security object loaded with it (system1.ts).
-    const loadsSecurity = !!flApp && classify(flApp).memoryModel === "bcu1";
+    const loadsSecurity = classify(flApp).memoryModel === "bcu1";
     let flFingerprint: string | null = null;
     return programOrPreview(state,
       { projectId: id, deviceId, deviceName: dev.name, ia: dev.ia, kind: "flash-params" }, dryParams, "before-flash",
       (progress, commit, gate) => programSubmission(state, id, deviceId, dev.programmingToken, dryParams, () => {
         if (loadsSecurity) flFingerprint = securityTablesWithFingerprint(state, id, deviceId, [], dev.ia).fingerprint;
         return flashDeviceParameters({
-          projectId: id, deviceId, ia: dev.ia, appXml,
+          projectId: id, deviceId, ia: dev.ia, app: flApp,
           connection: conn, secure,
           params: flashParams, baseParams: flashBase, moduleInstances: flashModules, dataDir: state.dataDir,
           ...knxIpOf(db, id, deviceId, dev.ia),

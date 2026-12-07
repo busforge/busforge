@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { appProgramName, type CatalogProduct } from "@busforge/project";
+import { appProgramName, type CatalogProduct, type ProgramArchive } from "@busforge/project";
 
 // Catalog layer: manufacturer application programs, keyed by application-program
 // id (a device's devices.app_program_id). Global and shared across projects; a
@@ -24,6 +24,26 @@ export function getAppProgram(db: Database, id: string): string | null {
 export function putCatalogBaggage(db: Database, appProgramId: string, files: Map<string, { name: string; data: Buffer }>): void {
   const ins = db.prepare("INSERT OR IGNORE INTO catalog_baggage (app_program_id, baggage_id, name, data) VALUES (?, ?, ?, ?)");
   for (const [id, f] of files) ins.run(appProgramId, id, f.name, f.data);
+}
+
+// Stream each referenced application program and its TypePicture baggage from an open archive into
+// SQLite one program at a time, enforcing the shared embedded-file size budget as pictures arrive.
+export function ingestArchivePrograms(
+  db: Database,
+  archive: ProgramArchive,
+  programIds: Iterable<string>,
+  checkBudget: (blobs: Iterable<{ name: string; bytes: number }>) => void,
+): void {
+  for (const pid of programIds) {
+    const xml = archive.readAppProgram(pid);
+    if (xml === undefined) continue;
+    putAppProgram(db, pid, xml);
+    const pics = archive.readPicturesFor(xml);
+    if (pics.size > 0) {
+      checkBudget([...pics.values()].map((f) => ({ name: f.name, bytes: f.data.length })));
+      putCatalogBaggage(db, pid, pics);
+    }
+  }
 }
 
 // One stored baggage file of a program, or null.

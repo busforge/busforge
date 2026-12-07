@@ -221,11 +221,17 @@ type ProjectComObjOverrides = { comObjectOverrides: NonNullable<FullDownloadCtx[
 // it (deviceservice.ts resolveComObjOverrideBase), required for the same reason.
 type BaselineComObjOverrides = ProjectComObjOverrides & { comObjectOverrideBase: NonNullable<GaFlashCtx["comObjectOverrideBase"]> };
 
+// Callers that already parsed the application (e.g. server routes via state.appCache) pass `app`
+// directly to avoid re-parsing a multi-megabyte XML per operation; standalone callers and tests may
+// still pass `appXml`.
+type AppSource = { app: AppConfig; appXml?: string } | { app?: undefined; appXml: string };
+const appOf = (opts: AppSource): AppConfig => opts.app ?? parseAppConfig(opts.appXml!);
+
 // Program a device\'s parameter segment from its stored configuration. Whether the device is never programmed
 // (ParamFlashCtx.neverProgrammed) is required here, where the product layer lets it be absent, so no route
 // flashes such a device as if it held its baseline.
-export function flashDeviceParameters(opts: Omit<ParamFlashCtx, "persistBackups" | "neverProgrammed"> & ServerScope & { neverProgrammed: boolean }): Promise<FlashResult> {
-  const cfg = parseAppConfig(opts.appXml);
+export function flashDeviceParameters(opts: Omit<ParamFlashCtx, "persistBackups" | "neverProgrammed" | "appXml"> & ServerScope & AppSource & { neverProgrammed: boolean }): Promise<FlashResult> {
+  const cfg = appOf(opts);
   const profile = classify(cfg);
   const ctx: ParamFlashCtx = { ...opts, persistBackups: backupPersister(opts.dataDir, opts.projectId) };
   return withDeviceSession(opts.connection, opts.ia, sessionApp(profile.mask, cfg), opts.onProgress, (dev, mask) => profile.flashParameters(dev, mask, ctx), opts.secure);
@@ -244,10 +250,10 @@ function refuseSessionWithoutSecurityObject(opts: { secure?: SecureCreds; securi
 // the app\'s declared table capacity (<AddressTable>/<AssociationTable> MaxEntries); the
 // GA-flash growth guard depends on it. Without the cfg it would fall back to "no growth
 // beyond the current table" and refuse every legitimate add.
-export function flashDeviceGroupAddresses(opts: Omit<GaFlashCtx, "persistBackups"> & ServerScope & BaselineComObjOverrides & { appXml: string }): Promise<FlashResult> {
+export function flashDeviceGroupAddresses(opts: Omit<GaFlashCtx, "persistBackups"> & ServerScope & BaselineComObjOverrides & AppSource): Promise<FlashResult> {
   const refused = refuseSessionWithoutSecurityObject(opts);
   if (refused) return refused;
-  const cfg = parseAppConfig(opts.appXml);
+  const cfg = appOf(opts);
   const profile = classify(cfg);
   const ctx: GaFlashCtx = { ...opts, persistBackups: backupPersister(opts.dataDir, opts.projectId) };
   return withDeviceSession(opts.connection, opts.ia, sessionApp(profile.mask, cfg), opts.onProgress, (dev, mask) => profile.flashGroupTables(dev, mask, ctx), opts.secure);
@@ -255,10 +261,10 @@ export function flashDeviceGroupAddresses(opts: Omit<GaFlashCtx, "persistBackups
 
 // Write a parameter change that alters the com-object table: parameters, the com-object table they
 // imply and the group tables, in one bracket (profile.flashStructure).
-export function flashDeviceStructure(opts: Omit<StructureFlashCtx, "persistBackups"> & ServerScope & BaselineComObjOverrides): Promise<FlashResult> {
+export function flashDeviceStructure(opts: Omit<StructureFlashCtx, "persistBackups" | "appXml"> & ServerScope & BaselineComObjOverrides & AppSource): Promise<FlashResult> {
   const refused = refuseSessionWithoutSecurityObject(opts);
   if (refused) return refused;
-  const cfg = parseAppConfig(opts.appXml);
+  const cfg = appOf(opts);
   const profile = classify(cfg);
   const ctx: StructureFlashCtx = { ...opts, persistBackups: backupPersister(opts.dataDir, opts.projectId) };
   return withDeviceSession(opts.connection, opts.ia, sessionApp(profile.mask, cfg), opts.onProgress, (dev, mask) => profile.flashStructure(dev, mask, ctx), opts.secure);
@@ -267,10 +273,10 @@ export function flashDeviceStructure(opts: Omit<StructureFlashCtx, "persistBacku
 // Commission a device from nothing: application id, parameter image, com-object table and group
 // tables in one bracket. Unlike a parameter download this AUTHORS the com-object table, because a
 // virgin device has none to keep. Hardware-verified only where docs/commissioning.md says so.
-export function downloadDeviceFull(opts: Omit<FullDownloadCtx, "persistBackups"> & ServerScope & ProjectComObjOverrides): Promise<FlashResult> {
+export function downloadDeviceFull(opts: Omit<FullDownloadCtx, "persistBackups" | "appXml"> & ServerScope & ProjectComObjOverrides & AppSource): Promise<FlashResult> {
   const refused = refuseSessionWithoutSecurityObject(opts);
   if (refused) return refused;
-  const cfg = parseAppConfig(opts.appXml);
+  const cfg = appOf(opts);
   const profile = classify(cfg);
   const ctx: FullDownloadCtx = { ...opts, persistBackups: backupPersister(opts.dataDir, opts.projectId) };
   return withDeviceSession(opts.connection, opts.ia, sessionApp(profile.mask, cfg), opts.onProgress, (dev, mask) => profile.downloadFull(dev, mask, ctx), opts.secure);
@@ -279,7 +285,7 @@ export function downloadDeviceFull(opts: Omit<FullDownloadCtx, "persistBackups">
 // Read a device\'s current state back off the bus into a programmed baseline (drift
 // detection). Read-only: nothing is written to the device.
 export function readDeviceState(opts: ReadStateOpts & { ia: string; connection: Connection; secure?: SecureCreds }): Promise<DeviceStateRead> {
-  const cfg = parseAppConfig(opts.appXml);
+  const cfg = appOf(opts);
   const app = sessionApp(classify(cfg).mask, cfg);
   return readStateIn((body) => withDeviceSession(opts.connection, opts.ia, app, opts.onProgress, body, opts.secure), cfg, opts);
 }
@@ -306,11 +312,11 @@ export function readDeviceState(opts: ReadStateOpts & { ia: string; connection: 
 // objects whose flags it could not take. The group-address dry run above runs under that baseline, so
 // its flags come from the device and show nothing about the parameters (see deviceops.ts distinguishable).
 type OverrideRows = { comObjRefId: string; attrs: Record<string, string> }[];
-export type ReadStateOpts = ReadStateCtx & { appXml: string; deviceId: string; ia: string; holds?: boolean; comObjectOverrides?: ReadonlyMap<number, ComObjInstanceOverride>; comObjectOverrideBaseRows?: OverrideRows };
+export type ReadStateOpts = ReadStateCtx & AppSource & { deviceId: string; ia: string; holds?: boolean; comObjectOverrides?: ReadonlyMap<number, ComObjInstanceOverride>; comObjectOverrideBaseRows?: OverrideRows };
 export type DeviceStateRead = DeviceReadback & { programIdMatches?: boolean | null; loaded?: boolean; imageMatches?: boolean | null; imageRefused?: string; imageRefusedCode?: string; constantsDiffer?: ConstantDifference[]; comObjOverrideBase?: OverrideRows; comObjFlagsUndecoded?: number[] };
 // The read on one device session: every step below on `dev`.
 export function readStateOn(dev: KnxDevice, mask: string, opts: ReadStateOpts): Promise<DeviceStateRead> {
-  return readStateIn((body) => body(dev, mask), parseAppConfig(opts.appXml), opts);
+  return readStateIn((body) => body(dev, mask), appOf(opts), opts);
 }
 
 // A device session: `body` runs on the device, and the session ends with it.
@@ -382,7 +388,7 @@ async function readStateIn(inSession: InSession, cfg: AppConfig, opts: ReadState
         const progress = (_p: string, d?: number, t?: number) => opts.onProgress?.("check", d, t);
         // memorylessKnown: the dry run asks only whether a flash would write; a hidden byte it would refuse to
         // overwrite (ParamFlashCtx.memorylessKnown) comes with an owned byte that differs, so the answer is yes.
-        const common = { deviceId: opts.deviceId, appXml: opts.appXml, params: values, baseParams: values, moduleInstances, memorylessKnown: true, dryRun: true, persistBackups: () => "", signal: opts.signal, onProgress: progress };
+        const common = { deviceId: opts.deviceId, params: values, baseParams: values, moduleInstances, memorylessKnown: true, dryRun: true, persistBackups: () => "", signal: opts.signal, onProgress: progress };
         const notCancelled = () => { if (opts.signal?.aborted) throw new ApiError("READ_ABORTED", "read aborted"); };
         notCancelled();
         const par = await inSession((dev, mask) => profile.flashParameters(dev, mask, common));

@@ -42,7 +42,7 @@ let unit: CollectedUnit | null = null;
 const backups = (projectId: string) => () => `/data/projects/${projectId}/backups/backup.json`;
 const onUnit = <O, R>(realFn: (o: O) => Promise<R>, run: (dev: KnxDevice, mask: string, o: O) => Promise<R>) =>
   (o: O): Promise<R> => (unit ? run(asDevice(unit), unit.mask, o) : realFn(o));
-const profileOf = (o: { appXml: string }) => classify(parseAppConfig(o.appXml));
+const profileOf = (o: { app?: AppConfig; appXml?: string }) => classify(o.app ?? parseAppConfig(o.appXml!));
 await mock.module("../../apps/server/src/deviceprofile.ts", () => ({
   ...real,
   readDeviceState: onUnit(realRead, (dev, mask, o) => realReadOn(dev, mask, o)),

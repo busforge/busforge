@@ -10,7 +10,9 @@ project as a backup and a way to program the device without Busforge.
 
 ## What you need
 
-- A host with **Docker** (Docker Engine with the compose plugin, or a desktop Docker runtime). See
+- A host with **Docker** (Docker Engine with the compose plugin, or a desktop Docker runtime) and
+  at least **2 GB of RAM** for the container, or **4 GB** for large projects or multi-megabyte
+  application programs such as OpenKNX ([deployment.md](deployment.md#memory)). See
   [Tested platforms](#tested-platforms) for what has actually run.
 - A **KNXnet/IP interface or router** on the network that accepts a plain (not IP Secure) tunnel,
   or a **KNX USB interface** together with the [bridge](#a-knx-usb-interface-through-the-bridge).
