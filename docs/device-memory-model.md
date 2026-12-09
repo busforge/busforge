@@ -464,9 +464,9 @@ and would leave either the segment's `<Data>` or the unit's bytes where the colo
   an application with little-endian parameters are refused.
 
 - **`TypeText` is its characters, then zero bytes to the end of the field** (System B and
-  System 7). A value as long as its field fills it without a closing zero, and on System B the
-  segment's `<Data>` does not enter: ETS writes the parameter's value over whatever `<Data>` holds there. ETS's images
-  show it on three products: the Theben DALI-Gateway KNX plus holds its admin password "dali" in its
+  System 7). A value as long as its field fills it without a closing zero (on System B), and the
+  segment's `<Data>` does not enter: ETS writes the parameter's value and zeros over whatever `<Data>` holds there. ETS's images
+  show it on four products: the Theben DALI-Gateway KNX plus holds its admin password "dali" in its
   8-byte field as `64 61 6c 69 00 00 00 00`; the MDT IP Interface/Router holds every text field at its
   value with zeros behind it (an empty description as 30 zero bytes where `<Data>` holds
   "Statuselement00"), its 30-character device name in its 30-byte field without a zero, and its

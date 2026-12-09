@@ -9,7 +9,8 @@ import { corpusDescribe } from "./corpus-test.ts";
 import { giraM0008Configuration } from "./gira-m0008-config.ts";
 import { tempDir } from "./test-temp.ts";
 import { CollectedUnit, asDevice, type Collection } from "../packages/product/test/collected-unit.ts";
-import { configurationOfImage, parseCapture, parseTunnelFrame, memoryImage, etsAllocations, reportedTableReferences, compareSegments, parseGaAnyForm, inferBase, captureDevice } from "./etsdiff.ts";
+import { loadKnxproj, readAppProgram } from "../packages/project/src/index.ts";
+import { configurationOfImage, parseCapture, parseTunnelFrame, memoryImage, etsAllocations, reportedTableReferences, compareSegments, parseGaAnyForm, inferBase, captureDevice, deviceConfiguration, deviceRows } from "./etsdiff.ts";
 
 // Timeouts measured with the corpus (docs/testing.md, "Timeouts of heavy tests"): tests here take up to 3.6 s with the
 // file alone (load 5-27) and up to 3.6 s with every workspace's tests in parallel (load 5-8). A full check on a busy
@@ -4012,5 +4013,59 @@ corpusDescribe("the MDT IP router's web interface password in a parameter flash"
     const leftBytes = changed.left.flatMap((r) => Array.from({ length: r.length }, (_, i) => r.address + i));
     expect(leftBytes).toEqual(bytes.filter((o) => !differs.includes(o)));
     expect(differs.map((o) => changed.written.get(o))).toEqual(differs.map((o) => changed.next.bytes[o]));
+  });
+});
+
+// Contributor capture for issue #6: ETS 6.3 partial download (application + group addresses) of an MDT BE-GT2Tx.01
+// (M-0083_A-008A-22-33A1, MV-0705, TextParameterEncoding="iso-8859-1") in service. Pins both behaviours that
+// previously hit PARAM_TEXT_UNSUPPORTED: System 7 zero-filling a text field over non-zero <Data> ("Auswahl") and
+// encoding "°" as single byte 0xB0 under declared iso-8859-1, plus read-back decoding of those fields.
+corpusDescribe("MDT BE-GT2Tx.01 (M-0083_A-008A-22-33A1) partial download against ETS", () => {
+  const CAPTURE = "mdt-be-gt2tx01-ets-partial.log";
+  const PROJECT = "mdt-be-gt2tx01-project.knxproj";
+
+  test("every byte ETS's partial download wrote matches, including System 7 zero-over-<Data> and iso-8859-1 text", () => {
+    const ia = deviceOf(CAPTURE);
+    const projBuf = readFileSync(capturePath(PROJECT));
+    const proj = loadKnxproj(projBuf, undefined, "project");
+    const dev = proj.devices.find((d) => d.ia === numToIa(ia));
+    expect(dev).toBeDefined();
+    const xml = readAppProgram(projBuf, dev!.appProgramId)!;
+    const cfg = parseAppConfig(xml);
+    const proc = parseLoadProcedures(xml);
+    const { params, instances, links, comObjectOverrides } = deviceConfiguration(cfg, deviceRows(proj, dev!.id));
+    const build = classify(cfg).planFullDownload(cfg.mask, { ia: numToIa(ia), params, links, proc, moduleInstances: instances, comObjectOverrides });
+    const cap = parseCapture(captureText(CAPTURE), ia);
+    const mem = memoryImage(cap.writes);
+    const r = compareSegments(build.segments.map((seg) => ({ seg, address: seg.address, baseSource: "declared" })), mem, etsAllocations(cap), []);
+
+    expect(r.unattributed).toEqual([]);
+    expect(r.segments.map((s) => [s.id.split("_").pop(), s.compared, s.divergences.length, s.etsOnly.length])).toEqual([
+      ["AS-4000", 1, 0, 0],
+      ["AS-4000", 60, 0, 0],
+      ["AS-4201", 61, 0, 0],
+      ["AS-4400", 543, 0, 0],
+      ["AS-4620", 1250, 0, 0],
+    ]);
+
+    // Pin the two issue #6 cases directly on AS-4620 without embedding the installation's label strings.
+    const as4620Seg = cfg.absoluteSegments.find((s) => s.id.endsWith("AS-4620"))!;
+    const as4620Img = build.segments.find((s) => s.id === as4620Seg.id)!.image;
+    // P-244 (+1555, 15 bytes): <Data> holds "Auswahl\0..."; ETS writes 5 characters + 10 zeros, overwriting 0x68/0x6c.
+    expect(as4620Seg.data.subarray(1555, 1562).toString("latin1")).toBe("Auswahl");
+    expect([...as4620Img.subarray(1560, 1570)]).toEqual(Array(10).fill(0));
+    expect(mem.get(as4620Seg.address + 1560)).toBe(0);
+    expect(mem.get(as4620Seg.address + 1561)).toBe(0);
+    // Declared iso-8859-1: UP-1521 (+745) and UP-1836 (+917) end in "°K" (0xB0 0x4B) and round-trip via read-back.
+    expect(cfg.textParameterEncoding).toBe("iso-8859-1");
+    const decoded = decodeAbsoluteImage(toAppModel(cfg, { includeUnions: true }), as4620Seg.id, as4620Img);
+    for (const [offset, refId] of [[745, "M-0083_A-008A-22-33A1_UP-1521_R-9882"], [917, "M-0083_A-008A-22-33A1_UP-1836_R-11784"]] as const) {
+      const field = as4620Img.subarray(offset, offset + 20);
+      const deg = field.indexOf(0xb0);
+      expect(deg).toBeGreaterThan(0);
+      expect(field[deg + 1]).toBe(0x4b);
+      expect(mem.get(as4620Seg.address + offset + deg)).toBe(0xb0);
+      expect(decoded.get(refId)).toBe(params.get(refId));
+    }
   });
 });

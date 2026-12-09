@@ -162,8 +162,7 @@ What each row does not show:
   - **Theben Meteodata 140 S, Steinel M-008E**: an active text parameter (the Meteodata's EIS 5
     threshold channels) is written as ETS's partial download switching a Meteodata threshold channel on
     writes it, its characters and zeros to the end of the field (capture comparison); on the Meteodata
-    unit the threshold channel's texts were written so by its structural flash, none on the M-008E. A value that fills its field, and one whose closing zeros would fall on a
-    non-zero byte of the segment's `<Data>`, are refused, since no System 7 capture shows either; a
+    unit the threshold channel's texts were written so by its structural flash, none on the M-008E. A value that fills its field is refused, since no System 7 capture shows one; a
     read-back leaves such a field out.
 - **Colour parameters.** An RGB colour on a System B device is written and read back as ETS's
   parameter downloads onto the Jung 400021SE write it (capture comparison: each download's changed

@@ -223,6 +223,8 @@ export const CORPUS_FILES: readonly string[] = [
     "mdt-be02001-ets-partial-sender-high.log",
     "mdt-be02001-ets-partial-sender-low.log",
     "mdt-be02001-ets-partial-structure.log",
+    "mdt-be-gt2tx01-ets-partial.log",
+    "mdt-be-gt2tx01-project.knxproj",
     "mdt-ip-secure-ets6log-fulldownload.txt",
     "mdt-ip-secure-unit-knxip.json",
     "mdt-ip-secure-unit-memory.json",

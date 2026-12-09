@@ -416,8 +416,8 @@ function absoluteSegmentTargets(
       // l. 183, row 09F0 of Memory[$4000-$5FFF]). ETS's partial download of the MDT BE-GT2Tx.01 (M-0083_A-008A-22-33A1,
       // MV-0705) wrote the 5-character value of a 15-byte field at +1555 of AS-4620 as its characters and ten zeros
       // over <Data> "Auswahl" (41 75 73 77 61 68 6c 00 …), a zero over the non-zero <Data> byte 68 at +1560 among
-      // them, and its neighbouring fields in the same 52-byte memory write alike (issue #6; the capture is the
-      // installation's and is not in the corpus). So the codec's zeros take the rest of the field whatever <Data>
+      // them, and its neighbouring fields in the same 52-byte memory write alike (issue #6; private corpus
+      // captures/mdt-be-gt2tx01-ets-partial.log). So the codec's zeros take the rest of the field whatever <Data>
       // holds there, as on System B. No capture of a System 7 product shows a value filling its field, nor any
       // text on System 1: those are refused.
       let textRefusal: ProductError | undefined;

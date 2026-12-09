@@ -305,14 +305,15 @@ export const imageWritableType = (t: { base: string; colorSpace?: string }): boo
 //    byte a capture shows, and is refused.
 //  - syn-text-initialvalue, "utf-8": "Bussardhorst Süd" as 42 75 … 53 C3 BC 64 and zeros to the 20-byte field.
 //  - ETS 6's partial download of the MDT BE-GT2Tx.01 (M-0083_A-008A-22-33A1, MV-0705), "iso-8859-1": two values
-//    ending in "°K" with "°" as the single byte B0 and zeros to the 20-byte field (issue #6). ISO 8859-1 gives every
+//    ending in "°K" with "°" as the single byte B0 and zeros to the 20-byte field (issue #6; private corpus
+//    captures/mdt-be-gt2tx01-ets-partial.log). ISO 8859-1 gives every
 //    character from A0 to FF one byte of its own value; 80-9F are its C1 control codes, which no capture shows.
 // No capture shows another declared encoding (an OpenKNX application declares "iso-8859-15") with a
 // character beyond ASCII, a zero character, a field that is not whole bytes from bit 0, or a field-length
 // value in an application declaring TextParameterZeroTerminate: those are refused.
 const LATIN_AMBIGUOUS = new Set([0xa4, 0xa6, 0xa8, 0xb4, 0xb8, 0xbc, 0xbd, 0xbe]);
-const latinShown = (c: number) => c <= 0x7f || (c >= 0xa0 && c <= 0xff && !LATIN_AMBIGUOUS.has(c));
 const iso88591Shown = (c: number) => c <= 0x7f || (c >= 0xa0 && c <= 0xff);
+const latinShown = (c: number) => iso88591Shown(c) && !LATIN_AMBIGUOUS.has(c);
 
 // A value that begins or ends with a blank (what String.prototype.trim removes) is refused: the catalogue
 // and the project keep those characters (parseAppConfig, the project's parse), and no ETS image shows

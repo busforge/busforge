@@ -201,7 +201,7 @@ describe("text parameters", () => {
     });
     // ETS 6's partial download of the MDT BE-GT2Tx.01 (M-0083_A-008A-22-33A1, "iso-8859-1") wrote "°" as B0 (issue #6).
     test("declared iso-8859-1: one byte per character from A0 to FF, and decodes back; C1 codes and above FF refused", () => {
-      expect(bytes(enc("iso-8859-1"), "Essen °K")).toBe("457373656e20b04b");
+      expect(bytes(enc("iso-8859-1"), "Temp. °K")).toBe("54656d702e20b04b");
       expect(bytes(enc("iso-8859-1"), "½ l")).toBe("bd206c0000000000");
       expect(roundtrip(enc("iso-8859-1"), { "R-P": "Küche" })["R-P"]).toBe("Küche");
       expect(() => bytes(enc("iso-8859-1"), "5 €")).toThrow(/iso-8859-1/);
