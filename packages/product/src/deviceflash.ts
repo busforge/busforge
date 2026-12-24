@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppConfig, CfgAbsSegment, ModuleInstance } from "./appconfig.ts";
-import { buildAbsoluteSegmentTargets, absoluteBuildInstances, mergeOwnedBits, wholeBytes, parameterMemoryBytes, differingConstants, type ConstantDifference, type DeviceSegmentTarget } from "./deviceimage.ts";
+import { buildAbsoluteSegmentTargets, absoluteBuildInstances, mergeOwnedBits, wholeBytes, parameterMemoryBytes, differingConstants, type ConstantDifference, type DeviceSegmentTarget, type RelativeSegmentTarget } from "./deviceimage.ts";
 import { flattenSteps, lsmIdx, stepAddress, stepSize, stepOffset, objIdx, memType, segType, segAccess, segFlags, closingSteps, taskCtrl1Of, taskPtrOf, taskCtrl2Of, masterResetOf, capturedMasterResetRefusal, delayOf, bracketWritePropOf, PEI_LSM, relativeFullStepRefusal, relParamFullMode, stepObject, type LoadProcedures, type McbWrite, type ClosingStep, type ClosingOp } from "./loadproc.ts";
 import { buildGroupTablesMv0705, type ComObjectLink } from "./grouptables.ts";
 import { buildComObjectTableMv0705 } from "./comobjbuild.ts";
@@ -418,6 +418,12 @@ function refuseHiddenBytes(segId: string, address: number, have: Buffer, image: 
   if (!at.length) return;
   const list = at.slice(0, 8).map((a) => `0x${a.toString(16)}`).join(", ") + (at.length > 8 ? ` and ${at.length - 8} more` : "");
   throw new ProductError("PARAM_HIDDEN_BYTES_UNKNOWN", `segment ${segId}: the unit holds other values than the image at ${list}, bytes of parameters this configuration hides; ETS writes the image's <Data> or defaults there, but the project is not known to hold the values of its parameters without memory (not taken from ETS, not all assumed by a read-back), so whether they are hidden on the unit is not known; refusing to overwrite them`);
+}
+
+// The same for a System B flash: the bits of `target.hidden` the unit (`have`) holds otherwise than the template.
+export function refuseHiddenTemplate(target: RelativeSegmentTarget, address: number, have: Buffer): void {
+  const written = (target.hidden ?? []).map((h, i) => h & target.owned[i]);
+  refuseHiddenBytes(`LSM ${target.lsm}`, address, have, target.bytes, new Array<number>(target.size).fill(0), written, written.map(Boolean));
 }
 
 export function planAbsoluteStructuralFlash(

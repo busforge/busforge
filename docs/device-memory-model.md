@@ -370,10 +370,13 @@ that preserves a working device and one that corrupts a channel.
   parameter it gates on the MIX 2 is written at its default. An application without the option and
   with `MinEtsVersion` 5 or later gets every such parameter written at its default, as the GVS AMMA's
   ETS downloads show. Under `"Background"` ETS puts such a parameter's bytes at the template and writes
-  them with its image. Its full download, which writes the whole segment, leaves the unit as one that
-  does not own them, so Busforge follows it there (R14 names the bounds); a parameter or structural
-  flash, and the partial form of a full download, are refused, because ETS writes the template there
-  over what the unit holds. A combination no ETS download shows is refused (`PARAM_HIDDEN_UNSUPPORTED`) where
+  them with its image, in a partial download over what the unit holds. A full download writes the whole
+  segment, so Busforge does not own them there. A parameter or structural flash owns and writes them,
+  union members included, where R14 has a capture of it; elsewhere it is refused where such a default
+  differs from the template, and leaves the bytes as the unit holds them where none does. Where the project is not
+  known to hold the values of its parameters without memory, a unit that holds something else in those
+  bytes is refused (`PARAM_HIDDEN_BYTES_UNKNOWN`), as on System 7.
+  A combination no ETS download shows is refused (`PARAM_HIDDEN_UNSUPPORTED`) where
   the default and the template differ.
 - **A displaced channel variant is not owned.** A channel configured as a module occupies the
   memory of the simple-channel variant. The top-level variant's parameters still parse and

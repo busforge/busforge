@@ -187,10 +187,11 @@ What each row does not show:
   ([load-procedures.md](load-procedures.md#the-rules-by-level), R14), for the combinations an ETS
   download shows: every corpus application is one of them (capture comparison and ETS's download
   records), and bussard's synthetic products show MinEtsVersion 4 against 6 on System B and System 7.
-  On System B under `"Background"` that holds for the full download of an application without
-  `PreferPartialDownloadIfApplicationLoaded` only, shown into a simulator (20 applications whose hidden
-  defaults differ from the template, the Merten MEG6185 among them) and on no unit; writing only changes stays
-  refused, and so does such a parameter the project stores another value than its default for.
+  On System B under `"Background"` that holds for applications without
+  `PreferPartialDownloadIfApplicationLoaded`: the full download, shown into a simulator for 20 applications whose
+  hidden defaults differ from the template; the parameter flash and the structural flash with `MinEtsVersion` 4,
+  shown into a simulator on the Merten MEG6185 (two chains of nine and three ETS downloads, Busforge's
+  leaving the same bytes after each). Neither has run on a unit.
   Any other combination, System 1 included, is refused where the default and the template differ
   (`PARAM_HIDDEN_UNSUPPORTED`); a read-back leaves such a parameter out.
 - **Jung 400021SE** runs in Data Secure mode, secure-commissioned by ETS. Its plain claims were shown

@@ -446,11 +446,12 @@ export type EtsOutcome ={ kind: "completed" } | { kind: "ets-failed"; why: strin
 
 // From ETS6.log: the application download of `ia` (from ETS's StartLoadDevice to the end of its load task)
 // connected to the simulator's endpoint alone, and ETS recorded the application, its parameters and group
-// addresses as loaded. Anything less is not shown to be a download into the simulator.
-export function etsOutcome(ets6log: string, ia: string, endpoint: string): EtsOutcome {
+// addresses as loaded. Anything less is not shown to be a download into the simulator. `form`: the download as
+// ETS's StartLoadDevice names it, the application's or a partial one.
+export function etsOutcome(ets6log: string, ia: string, endpoint: string, form: "Application" | "Partial" = "Application"): EtsOutcome {
   const lines = ets6log.split("\n");
-  const starts = lines.flatMap((l, i) => (l.includes(`StartLoadDevice(Application) ${ia} `) ? [i] : []));
-  if (starts.length !== 1) return { kind: "driver-failed", why: `ETS6.log holds ${starts.length} application downloads of ${ia}, not one` };
+  const starts = lines.flatMap((l, i) => (l.includes(`StartLoadDevice(${form}) ${ia} `) ? [i] : []));
+  if (starts.length !== 1) return { kind: "driver-failed", why: `ETS6.log holds ${starts.length} ${form.toLowerCase()} downloads of ${ia}, not one` };
   const end = lines.findIndex((l, i) => i > starts[0] && l.includes(`LoadDeviceTask - End LoadApplicationProgram ${ia} `));
   // A load task that fails ends without that line: ETS logs the task's exception instead and goes on
   // reconnecting to the interface afterwards.

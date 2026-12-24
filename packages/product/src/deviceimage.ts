@@ -618,18 +618,20 @@ function absoluteSegmentTargets(
 //  - System B, LegacyPatchAlways (non-Access="None") under "None" or "Background", outside a branch ETS evaluated
 //    and did not take: the default. The MIX 2's P-202, gated by a choose on an unset Merker;
 //    `syn-legacy-patch-always` and `syn-param-calculation` under "Background", in no block.
-//  - System B, "Background", without LegacyPatchAlways, in the full form of a full download (`fullForm`): the
-//    template, as far as the ETS downloads go (backgroundTemplateShown): a rejected parameter, user-facing from
-//    MinEtsVersion 3 to 5 or undeclared and Access="None" from 3 to 5; one in a skipped branch, user-facing at 4
-//    (Merten MEG6185, M-000C_A-1841-10-5CEF-O0064) and 5, Access="None" at 5; one in no block at 5. A rejected
-//    DefaultUnionParameter of an idle union follows it, user-facing only. Refused all the same:
-//    - where the project stores another value than the default for the parameter or a member of the union
+//  - System B, "Background", without LegacyPatchAlways: the template, whatever value the project stores for the
+//    parameter. By the form of the write (`form`), as far as the ETS downloads go (backgroundTemplateShown):
+//    - "full", the full form of a full download, which writes the whole segment: a rejected parameter, user-facing
+//      from MinEtsVersion 3 to 5 or undeclared and Access="None" from 3 to 5; one in a skipped branch, user-facing at
+//      4 and 5, Access="None" at 5; one in no block at 5. A stored value unlike the default is shown at 4 only
 //      (refuseStoredHidden);
-//    - in every other form: ETS's download into the loaded application writes the template back over the unit's
-//      bytes (M-0004_A-1111-12-8CCD-O000A, M-0022_A-20D3-11-4134-O000A), where Busforge's keeps what it does not own;
-//    - with PreferPartialDownloadIfApplicationLoaded: every captured product with a factory image
-//      (Hardware2Program/@LoadedImage) declares it, ETS leaves the communication flag of unlinked objects set there
-//      (M-00A7_A-2103-10-DB2A), and the write path knows no factory image.
+//    - "changes", ETS's partial download, which writes the template over what the unit holds: a rejected or skipped
+//      parameter at 4, the bits a partly active union leaves over included (Merten MEG6185,
+//      M-000C_A-1841-10-5CEF-O0064, by a parameter change and by one that alters the com-object table; Access="None" in
+//      the partial form of a full download, M-0004_A-1111-12-8CCD-O000A, M-0022_A-20D3-11-4134-O000A);
+//    A rejected DefaultUnionParameter of an idle union follows it, user-facing only. An application that declares
+//    PreferPartialDownloadIfApplicationLoaded is refused: every captured product with a factory image
+//    (Hardware2Program/@LoadedImage) declares it, ETS leaves the communication flag of unlinked objects set there
+//    (M-00A7_A-2103-10-DB2A), and the write path knows no factory image.
 //  - System 7, "Background": the template (including Access="None"). Every System 7 application in the corpus
 //    (ETS captures).
 //  - System 7, no option: for user-facing parameters, the default from MinEtsVersion 5 (`syn-s7-hidden-default`,
@@ -662,9 +664,12 @@ export function declaredHiddenOptions(app: Pick<AppConfig, "downloadInvisiblePar
 }
 
 export type HiddenWrite = "default" | "template" | { refuse: string };
+// The write an image is built for, where it decides what Busforge writes for a hidden parameter (hiddenParameterRule):
+// "full" the full form of a full download, "changes" a parameter or structural flash.
+export type WriteForm = "full" | "changes";
 export function hiddenParameterRule(
   app: AppConfig,
-  p: { rejected: boolean; patchAlways: boolean; accessNone: boolean; moduleInstance?: boolean; untaken?: boolean; fullForm?: boolean },
+  p: { rejected: boolean; patchAlways: boolean; accessNone: boolean; moduleInstance?: boolean; untaken?: boolean; form?: WriteForm },
 ): HiddenWrite {
   const family = maskInfo(app.mask).family;
   const option = app.downloadInvisibleParameters;
@@ -704,7 +709,8 @@ export function hiddenParameterRule(
     if (option === "Background" && backgroundTemplateShown(app, p)) {
       const shown = `ETS's full downloads leave it at the template on ${family} with ${declared}`;
       if (app.loadProcedures.preferPartialIfLoaded) return { refuse: `${shown}, but the application declares PreferPartialDownloadIfApplicationLoaded, as products with a factory image do, whose com-object table ETS writes otherwise than Busforge; refusing to write the device otherwise than ETS does` };
-      return p.fullForm ? "template" : { refuse: `${shown}, while a download of changes writes the template over what the unit holds there, which Busforge does not do; a full download is not refused for this; refusing to leave the device otherwise than ETS does` };
+      if (p.form === "full" || (p.form === "changes" && major === 4 && (p.rejected || p.untaken))) return "template";
+      return { refuse: `${shown}, and no capture shows what its download of changes writes there for such an application; a full download is not refused for this; refusing to write only the changes` };
     }
     return refuse("a parameter the configuration does not show");
   }
@@ -730,7 +736,7 @@ function backgroundTemplateShown(app: AppConfig, p: { rejected: boolean; untaken
 // The rule of each parameter no active ref places, by its id in the image model, over all its refs: refs it
 // decides differently for refuse.
 const INSTANCE = /_M-\d+_MI-\d+/;
-function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: string }>, rejectedRefs: Set<string>, untakenRefs: Set<string>, shown: Set<string | undefined>, fullForm = false): Map<string, HiddenWrite> {
+function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: string }>, rejectedRefs: Set<string>, untakenRefs: Set<string>, shown: Set<string | undefined>, form?: WriteForm): Map<string, HiddenWrite> {
   const out = new Map<string, HiddenWrite>();
   for (const ref of refs) {
     const isModule = INSTANCE.test(ref.id);
@@ -738,7 +744,7 @@ function hiddenRulesOf(app: AppConfig, refs: Iterable<{ id: string; paramId: str
     if (!p || shown.has(ref.paramId)) continue;
     const r = app.refs.get(isModule ? ref.id.replace(INSTANCE, "") : ref.id);
     const accessNone = isAccessNone(p, r);
-    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), untaken: untakenRefs.has(ref.id), patchAlways: !!p.patchAlways, accessNone, moduleInstance: isModule, fullForm });
+    const rule = hiddenParameterRule(app, { rejected: rejectedRefs.has(ref.id), untaken: untakenRefs.has(ref.id), patchAlways: !!p.patchAlways, accessNone, moduleInstance: isModule, form });
     const was = out.get(ref.paramId);
     if (was === undefined || typeof was !== "string") { if (was === undefined) out.set(ref.paramId, rule); continue; }
     if (was !== rule) out.set(ref.paramId, typeof rule === "string" ? { refuse: `its ParameterRefs are hidden in ways ETS writes differently (${was}, ${rule})` } : rule);
@@ -788,7 +794,9 @@ const hiddenRefusal = (refId: string, at: string, reason: string) =>
 // `defaulted`: inactive parameters written at their default although the values hold another value for them.
 // `refused`: ParameterRefs skipped in read-back mode (`textRefusals: "skip"`) because the codec refused them.
 // `hiddenRefused`: ParameterRefs skipped in read-back mode because their hidden-parameter rule refused.
-export interface RelativeSegmentTarget { lsm: number; size: number; bytes: Buffer; owned: number[]; verify: number[]; markers: number[]; constant: number[]; constants: ConstantPlacement[]; defaulted: Set<string>; refused: Set<string>; hiddenRefused: Set<string> }
+// `hidden`: the owned bits a download of changes writes at the segment's template because the configuration hides
+// every parameter there (WriteForm "changes").
+export interface RelativeSegmentTarget { lsm: number; size: number; bytes: Buffer; owned: number[]; verify: number[]; markers: number[]; constant: number[]; constants: ConstantPlacement[]; defaulted: Set<string>; refused: Set<string>; hiddenRefused: Set<string>; hidden?: number[] }
 
 // The parameter segment a filled System B full download (LdCtrlRelSegment Mode 1) leaves on the device:
 // on a segment without <Data>, unowned bytes hold the allocation's `fillByte` (left untouched by
@@ -814,16 +822,16 @@ export function fullDownloadParamImage(
   return out;
 }
 
-// fullForm: the image is the full form's of a full download, which writes the whole segment (hiddenParameterRule).
-type RelativeOpts = { lang?: string; moduleInstances?: ModuleInstance[]; ownIdleUnionDefaults?: boolean; textRefusals?: TextRefusals; fullFill?: number; fullForm?: boolean };
+// form: what the image is written by (WriteForm); unset, no hidden parameter whose rule depends on it is taken.
+type RelativeOpts = { lang?: string; moduleInstances?: ModuleInstance[]; ownIdleUnionDefaults?: boolean; textRefusals?: TextRefusals; fullFill?: number; form?: WriteForm };
 export function buildRelativeSegmentTarget(
   app: AppConfig,
   values: Map<string, string>,
   lsm: number,
   // ownIdleUnionDefaults: handle the DefaultUnionParameter member of each top-level union with no
   // active member where ETS captures prove it (owned on System B without DownloadInvisibleParameters
-  // from MinEtsVersion 5, kept at template for rejected branches under "None" and in the full form under
-  // "Background", refused otherwise
+  // from MinEtsVersion 5, kept at template for rejected branches under "None" and, as hiddenParameterRule
+  // says, under "Background", refused otherwise
   // where default and template differ). Read-back leaves it unset so proven idle unions stay unowned
   // while textRefusals: "skip" still records unproven ones in hiddenRefused.
   opts: RelativeOpts = {},
@@ -831,7 +839,7 @@ export function buildRelativeSegmentTarget(
   const built = relativeSegmentTarget(app, values, lsm, opts, {});
   if (!built?.taken.otherReading) return built?.target ?? null;
   const other = relativeSegmentTarget(app, values, lsm, opts, { prior: built.taken })!.target;
-  if (!sameWrites(built.target, other, ["bytes", "owned", "verify", "markers", "constant"])) throw unsettledDefaultRefusal(built.taken.unsettledChooses);
+  if (!sameWrites(built.target, other, ["bytes", "owned", "verify", "markers", "constant", "hidden"])) throw unsettledDefaultRefusal(built.taken.unsettledChooses);
   return built.target;
 }
 
@@ -860,7 +868,9 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
   const active = built.imageValues;
   // The parameters an active ref places: another ref of theirs is not a hidden parameter.
   const shown = new Set([...active.keys()].map((r) => model.refs.get(r)?.paramId));
-  const hiddenRules = hiddenRulesOf(app, model.refs.values(), built.rejectedRefs, built.untakenRefs, shown, opts.fullForm);
+  // ETS's download of changes is shown on a segment whose <Data> covers it, of an application without modules.
+  const form = opts.form === "changes" && (seg.data.length < seg.size || app.hasModules) ? undefined : opts.form;
+  const hiddenRules = hiddenRulesOf(app, model.refs.values(), built.rejectedRefs, built.untakenRefs, shown, form);
   // The hidden parameters whose bytes no ETS download shows: refused after the loop where their default would change a
   // byte no written parameter holds. `excludeMask` masks bytes excluded from the comparison (e.g. inside a module region).
   const unshown: { refId: string; param: Param; type: ParamType | undefined; resolveValue: () => string | undefined; reason: string; accessNone: boolean; excludeMask?: number[] }[] = [];
@@ -1049,32 +1059,30 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     }
   };
 
-  // Under System B "Background" every ETS download that shows a hidden plain parameter or idle union whose default
-  // differs from the template left at it is of a project that stores no other value there. One that stores another is
-  // refused, unless that value is the template's. `defaults`: the parameter's, then its ref's. `differs`: whether the
-  // default ETS leaves out differs from the template, where that is not this parameter's own.
-  const template = Buffer.from(img);
-  const refuseStoredHidden = (refId: string, param: Param, type: ParamType | undefined, defaults: [string | undefined, string | undefined], differs?: boolean) => {
-    const stored = calculated.get(refId);
-    if (family !== "system-b" || app.downloadInvisibleParameters !== "Background" || !type || stored === undefined || defaults.includes(stored)) return;
-    const asDefault = withValue(template, param, type, defaults[0]);
-    if (!(differs ?? !asDefault?.equals(template)) || (asDefault && withValue(template, param, type, stored)?.equals(asDefault))) return;
-    unshown.push({
-      refId, param, type, resolveValue: () => stored,
-      reason: `the project stores another value than the default for it, and no ETS download shows what ETS writes for such a parameter on ${family} with ${declared}; refusing rather than guessing`,
-      accessNone: false,
-    });
-  };
-  // Top-level union -> the refs of its members the project stores a value on.
-  let unionRefs: Map<string, string[]> | undefined;
-  const storedUnionRefs = () => {
-    if (unionRefs) return unionRefs;
-    unionRefs = new Map();
-    for (const id of calculated.keys()) {
-      const u = INSTANCE.test(id) || !model.refs.has(id) ? undefined : app.params.get(app.refs.get(id)?.paramId ?? "")?.unionId;
-      if (u !== undefined) (unionRefs.get(u) ?? unionRefs.set(u, []).get(u)!).push(id);
+  // The hidden parameters left at the template, each with the default ETS does not write (refuseStoredHidden).
+  const leftOut: { param: Param; value: string | undefined }[] = [];
+  // Under System B "Background" ETS leaves a hidden parameter at the template where the project stores another value for
+  // it than the default, a union member and a plain one alike, shown with MinEtsVersion 4 (M-000C_A-1841-10-5CEF-O0064).
+  // With another one a configuration that hides a default unlike the template and stores such a value is refused.
+  const refuseStoredHidden = () => {
+    const template = Buffer.alloc(seg.size);
+    seg.data.copy(template);
+    const free = (i: number) => ~(activeBits[i] | moduleRegionBits[i]) & 0xff;
+    const bytes = (p: Param, v: string | undefined): Buffer | null => {
+      const t = model.types.get(p.typeId);
+      return t && (!Number.isFinite(t.sizeInBit) || t.sizeInBit <= 8 * MAX_INT_BYTES || t.base === "Text") ? withValue(template, p, t, v) : null;
+    };
+    const unlike = (b: Buffer | null, other: Buffer) => !b || b.some((x, i) => ((x ^ other[i]) & free(i)) !== 0);
+    if (!leftOut.some(({ param, value }) => unlike(bytes(param, value), template))) return;
+    for (const [id, stored] of calculated) {
+      const p = INSTANCE.test(id) ? undefined : model.params.get(model.refs.get(id)?.paramId ?? "");
+      if (!p || p.offset === undefined || shown.has(p.id) || app.params.get(p.id)?.patchAlways || model.segments.find((s) => s.id === p.codeSegment)?.lsm !== lsm) continue;
+      const def = app.refs.get(id)?.value ?? p.value;
+      if (stored === def) continue;
+      const asStored = bytes(p, stored), asDefault = bytes(p, def);
+      if (!unlike(asStored, template) || (asDefault && !unlike(asStored, asDefault))) continue;
+      throw new ProductError("PARAM_HIDDEN_UNSUPPORTED", `the project stores ${stored} for parameter ${id} at offset ${p.offset} of the parameter segment (LSM ${lsm}), which this configuration does not show, and no ETS download shows what ETS writes for a hidden parameter with a stored value other than its default on ${family} with ${declared}; refusing rather than guessing`);
     }
-    return unionRefs;
   };
 
   for (const ref of model.refs.values()) {
@@ -1128,7 +1136,7 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
     if (cfgParam && !cfgParam.union && (isReachedModule || (!isModule && modOverlap !== "full")) && !shown.has(ref.paramId)) {
       const rule = hiddenRules.get(ref.paramId)!;
       if (rule === "template") {
-        if (!isModule) refuseStoredHidden(ref.id, param, wType, [param.value, cfgRef?.value]);
+        if (!isModule) leftOut.push({ param, value: param.value });
         continue;
       }
       // Lazy default resolution: defer hiddenParamDefault() until Pass 2 (after activeBits is complete)
@@ -1194,14 +1202,7 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       const rule = hiddenRules.get(ref.paramId)!;
       const keepTemplate = family === "system-b" && rule === "template"
         && (app.downloadInvisibleParameters === "None" || (app.downloadInvisibleParameters === "Background" && built.rejectedRefs.has(ref.id) && !unionAccessNone));
-      if (keepTemplate) {
-        // The union's bits are any member's: a value stored on one of them counts where the written default would differ.
-        const differs = !wType || !withValue(template, param, wType, defaultValue)?.equals(template);
-        for (const id of storedUnionRefs().get(cfgParam.unionId) ?? []) {
-          const member = model.params.get(model.refs.get(id)!.paramId)!;
-          refuseStoredHidden(id, member, model.types.get(member.typeId), [member.value, app.refs.get(id)?.value], differs);
-        }
-      }
+      if (keepTemplate) leftOut.push({ param, value: defaultValue });
       const writeDefault = !unionAccessNone && !cfgParam.patchAlways && family === "system-b" && app.downloadInvisibleParameters === undefined && rule === "default";
       if (keepTemplate) {
         // Proven: ETS keeps the segment template unowned.
@@ -1413,7 +1414,25 @@ function relativeSegmentTarget(app: AppConfig, values: Map<string, string>, lsm:
       }
     }
   }
-  return { target: { lsm, size: seg.size, bytes: img, owned, verify, markers, constant, constants: placements, defaulted, refused, hiddenRefused }, taken };
+  if (family === "system-b" && app.downloadInvisibleParameters === "Background" && form === "full" && minEtsMajor(app) !== 4) refuseStoredHidden();
+  // ETS's download of changes writes the template where the configuration hides a parameter, union members included.
+  const hidden = new Array<number>(seg.size).fill(0);
+  if (family === "system-b" && app.downloadInvisibleParameters === "Background" && form === "changes" && !opts.textRefusals) {
+    const hiddenVerify = new Array<number>(seg.size).fill(0);
+    for (const [paramId, rule] of hiddenRules) {
+      const p = model.params.get(paramId);
+      if (rule !== "template" || !p || p.offset === undefined || model.segments.find((s) => s.id === p.codeSegment)?.lsm !== lsm) continue;
+      const t = model.types.get(p.typeId);
+      const bits = t && Number.isFinite(t.sizeInBit) && t.sizeInBit > 0 ? t.sizeInBit : colorBits(app, p.typeId);
+      if (bits) markOwned(hidden, hiddenVerify, p.offset, p.bitOffset ?? 0, bits, seg.size, app.params.get(paramId)?.access !== "None");
+    }
+    for (let i = 0; i < seg.size; i++) {
+      hidden[i] &= ~(owned[i] | activeBits[i]) & 0xff;
+      owned[i] |= hidden[i];
+      verify[i] |= hiddenVerify[i] & hidden[i];
+    }
+  }
+  return { target: { lsm, size: seg.size, bytes: img, owned, verify, markers, constant, constants: placements, defaulted, refused, hiddenRefused, hidden }, taken };
 }
 
 // Merge a surgical relative target onto the live segment for a System B download: write

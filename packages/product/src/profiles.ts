@@ -9,7 +9,7 @@ import { buildDeviceConfig, refuseUnreachedInstances, type DeviceCapabilities, t
 import { byteWidth, checkParamLayout, MAX_INT_BYTES, validRawMaxSize, decodeParameterImage, decodeAbsoluteImage, imageValueForm } from "./image.ts";
 import { buildGroupTables, buildGroupTablesMv0705, decodeGroupTables, decodeGroupTablesMv0705, type ComObjectLink } from "./grouptables.ts";
 import { assessParCoverage, malformedStepRefusal, fullDownloadParCoverage, systemBMasterResets, declaredPropChecks, relParamFillByte, relParamFullMode, declaredMcbWrites, unrunGrpSteps, lsmIdx, stepAddress, type ParCoverage, type LoadProcedures, type McbWrite } from "./loadproc.ts";
-import { planAbsoluteParFlash, buildAbsoluteParFlash, absoluteStructuralBuild, planRelativeParFlash, planRelativeStructuralFlash, planRelativePartialFullDownload, changedOwned, differentialMask, declaredMcbRegions, type McbRegion, planAbsoluteStructuralFlash, absoluteStructuralImages, differingBytes, planAbsoluteFullDownload, absoluteFullStepRefusal, fullDownloadSegmentRefusal, absoluteFullForm, withClosing, withConfirmedRestart, planSystem7GaFlash, planSystem7TableBrackets, fullDownloadImageDigest, procedureSizeRefusal, relativeFullDownloadRefusal, type AbsFullSegment } from "./deviceflash.ts";
+import { planAbsoluteParFlash, buildAbsoluteParFlash, absoluteStructuralBuild, planRelativeParFlash, planRelativeStructuralFlash, planRelativePartialFullDownload, changedOwned, differentialMask, declaredMcbRegions, type McbRegion, planAbsoluteStructuralFlash, refuseHiddenTemplate, absoluteStructuralImages, differingBytes, planAbsoluteFullDownload, absoluteFullStepRefusal, fullDownloadSegmentRefusal, absoluteFullForm, withClosing, withConfirmedRestart, planSystem7GaFlash, planSystem7TableBrackets, fullDownloadImageDigest, procedureSizeRefusal, relativeFullDownloadRefusal, type AbsFullSegment } from "./deviceflash.ts";
 import { maskInfo, isMemoryMappedLsm, verifyModeDeclared, type MemoryModel, type SystemFamily } from "./masks.ts";
 import { type AppConfig, type ModuleInstance } from "./appconfig.ts";
 import type { AppModel, ParamBase } from "./application.ts";
@@ -1017,8 +1017,8 @@ export interface ParamFlashCtx extends WriteGate {
   stampRecord?: ImageStamp[];
   // Whether the project is known to hold the values of the parameters without memory that decide what the
   // configuration hides (its configuration came from ETS, or a read-back assumed every one it shows). On
-  // System 7 a hidden byte the unit holds otherwise than <Data> is written like ETS only then, refused
-  // otherwise (HiddenBytes). Absent: not known.
+  // System 7, and on System B where the flash writes hidden bytes at the template (RelativeSegmentTarget.hidden), a
+  // hidden byte the unit holds otherwise is written like ETS only then, refused otherwise (HiddenBytes). Absent: not known.
   memorylessKnown?: boolean;
   // The device has had no configuration of this project verified on it (it was placed, its product replaced,
   // or ETS never downloaded it), so what it holds is not what `baseParams` describes. The System B flash then
@@ -1506,7 +1506,7 @@ export class SystemBProfile extends DeviceProfile {
     // In the full form the download owns the whole segment: every byte we do not derive is the
     // allocation's fill (filled allocation) or the segment's <Data> it writes (unfilled). The partial form
     // merges the owned bytes into the unit's segment.
-    const target = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true, ...(full ? { ...full, fullForm: true } : {}) });
+    const target = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true, ...(full ? { ...full, form: "full" as const } : {}) });
     if (!target || target.size === 0) throw new ProductError("EMPTY_IMAGE", "built an empty parameter image; refusing to download");
 
     const view = buildDeviceConfig(cfg, ctx.params, undefined, instances);
@@ -1824,12 +1824,12 @@ export class SystemBProfile extends DeviceProfile {
     // unions with no active member are owned at their DefaultUnionParameter where ETS writes them
     // (GVS AMMA partial-download capture: exactly the owned bytes, those included; kept at
     // template for rejected branches under DownloadInvisibleParameters="None").
-    const projected = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: ctx.moduleInstances, ownIdleUnionDefaults: true });
+    const projected = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: ctx.moduleInstances, ownIdleUnionDefaults: true, form: "changes" });
     if (!projected || projected.size === 0) throw new ProductError("EMPTY_IMAGE", "built an empty parameter image; refusing to flash");
     const mcb = declaredMcbWrites(proc, projected.size, "par");
     // A device never programmed from this project holds nothing its baseline describes, so no baseline decides a byte.
     const baseProjected = ctx.neverProgrammed ? null : (() => {
-      try { return buildRelativeSegmentTarget(cfg, ctx.baseParams, LSM, { moduleInstances: ctx.moduleInstances, ownIdleUnionDefaults: true }); }
+      try { return buildRelativeSegmentTarget(cfg, ctx.baseParams, LSM, { moduleInstances: ctx.moduleInstances, ownIdleUnionDefaults: true, form: "changes" }); }
       catch (e) {
         if (!(e instanceof ProductError)) throw e;
         throw new ProductError(e.code, `the programmed baseline (the parameters the device was last programmed with), which decides the bytes the device reads as FF: ${e.message}`);
@@ -1850,6 +1850,7 @@ export class SystemBProfile extends DeviceProfile {
     // kept apart from the project's; the com-object table check above has held the structure the two share.
     const whole = !loaded || ctx.neverProgrammed === true;
     const { target, left: leftFF } = whole ? { target: projected, left: [] } : leaveUnreadUnchanged(current, projected, baseProjected, addr);
+    if (!ctx.memorylessKnown) refuseHiddenTemplate(target, addr, current);
 
     const { image, diffBytes } = mergeRelativeTarget(current, target);
     // A segment the allocation moves is written whole (writeSegmentOwned), the bytes left alone with the
@@ -2044,7 +2045,7 @@ export class SystemBProfile extends DeviceProfile {
       throw new ProductError("CHANNEL_MODULES_UNSUPPORTED",
         `parameter programming cannot place ${unmapped.length} stored value(s) for this device (e.g. ${unmapped[0]}); they would be dropped and that region reset to defaults. Refusing to flash to protect the device configuration.`);
     }
-    const projected = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true });
+    const projected = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true, form: "changes" });
     if (!projected || projected.size === 0) throw new ProductError("EMPTY_IMAGE", "built an empty parameter image; refusing to flash");
     // As in the parameter flash: the image of the programmed baseline decides the bytes the unit reads as FF. The
     // change alters the structure, so the baseline is built on its own module instances (the stored ones, else those
@@ -2052,7 +2053,7 @@ export class SystemBProfile extends DeviceProfile {
     // left alone.
     const baseInstances = cfg.hasModules ? (ctx.moduleInstances?.length ? ctx.moduleInstances : resolveModuleInstances(cfg, ctx.baseParams)) : [];
     const baseProjected = (() => {
-      try { return buildRelativeSegmentTarget(cfg, ctx.baseParams, LSM, { moduleInstances: baseInstances, ownIdleUnionDefaults: true }); }
+      try { return buildRelativeSegmentTarget(cfg, ctx.baseParams, LSM, { moduleInstances: baseInstances, ownIdleUnionDefaults: true, form: "changes" }); }
       catch (e) {
         if (!(e instanceof ProductError)) throw e;
         throw new ProductError(e.code, `the programmed baseline (the parameters the device was last programmed with), which decides the bytes the device reads as FF: ${e.message}`);
@@ -2081,6 +2082,7 @@ export class SystemBProfile extends DeviceProfile {
     // The bytes read as FF the project has not changed since the last programming stay as they are, as the
     // parameter flash leaves them (leaveUnreadUnchanged); a unit not loaded throughout takes every owned byte.
     const { target, left: leftFF } = loaded ? leaveUnreadUnchanged(current, projected, baseProjected, paramsAt) : { target: projected, left: [] };
+    if (!ctx.memorylessKnown) refuseHiddenTemplate(target, paramsAt, current);
     const { image, diffBytes: paramDiff } = mergeRelativeTarget(current, target);
     // A segment the allocation moves is written whole, the bytes left alone with the project's value.
     const movedImage = leftFF.length ? mergeRelativeTarget(current, projected).image : image;

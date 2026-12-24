@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { parseAppConfig, buildAbsoluteSegmentTargets, buildRelativeSegmentTarget, hiddenParameterRule, type AppConfig, type ModuleInstance } from "../src/index.ts";
+import { parseAppConfig, refuseHiddenTemplate, buildAbsoluteSegmentTargets, buildRelativeSegmentTarget, hiddenParameterRule, type AppConfig, type ModuleInstance } from "../src/index.ts";
 
 // What Busforge writes for a parameter the configuration does not show (docs/load-procedures.md, R14): the
 // application's <Options DownloadInvisibleParameters> and its MinEtsVersion decide, where an ETS download shows
@@ -41,7 +41,8 @@ ${opts.option || opts.preferPartial ? `<Options${opts.option ? ` DownloadInvisib
 
 const relative = (cfg: AppConfig, skip = false, fullFill?: number) =>
   buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, ...(skip ? { textRefusals: "skip" as const } : {}), ...(fullFill !== undefined ? { fullFill } : {}) })!;
-const fullForm = (cfg: AppConfig) => buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
+const fullForm = (cfg: AppConfig, values: [string, string][] = []) => buildRelativeSegmentTarget(cfg, new Map(values), 4, { ownIdleUnionDefaults: true, form: "full" })!;
+const changes = (cfg: AppConfig, values: [string, string][] = []) => buildRelativeSegmentTarget(cfg, new Map(values), 4, { ownIdleUnionDefaults: true, form: "changes" })!;
 const absolute = (cfg: AppConfig, skip = false) => buildAbsoluteSegmentTargets(cfg, new Map(), skip ? { textRefusals: "skip" } : {})[0];
 const hex = (t: { bytes: Buffer }) => t.bytes.toString("hex");
 const refused = (what: RegExp) => expect.objectContaining({ code: "PARAM_HIDDEN_UNSUPPORTED", message: expect.stringMatching(what) });
@@ -129,11 +130,11 @@ test("the rule: the combinations an ETS download shows, and a refusal for every 
   expect(modRows.map((r) => [...r.slice(0, 7), modRule(...(r.slice(0, 7) as [never, never, never, never, never, never, never]))])).toEqual(modRows.map((r) => [...r.slice(0, 7), r[7]]));
 });
 
-test('System B "Background": the template in the full form, as far as ETS full downloads show it, refused beyond and in every other form', () => {
+test('System B "Background": the template as far as ETS downloads of the form show it, refused beyond', () => {
   type Hidden = "rejected" | "skipped" | "unplaced";
-  const rule = (minEts: string | undefined, hidden: Hidden, accessNone: boolean, over: { fullForm?: boolean; patchAlways?: boolean; preferPartial?: boolean; mask?: "MV-0705"; option?: string } = {}) => {
+  const rule = (minEts: string | undefined, hidden: Hidden, accessNone: boolean, over: { form?: "full" | "changes" | "other"; patchAlways?: boolean; preferPartial?: boolean; mask?: "MV-0705"; option?: string } = {}) => {
     const cfg = app({ mask: over.mask ?? "MV-07B0", option: over.option ?? "Background", minEts, preferPartial: over.preferPartial });
-    const r = hiddenParameterRule(cfg, { rejected: hidden === "rejected", untaken: hidden !== "unplaced", patchAlways: over.patchAlways ?? false, accessNone, fullForm: over.fullForm ?? true });
+    const r = hiddenParameterRule(cfg, { rejected: hidden === "rejected", untaken: hidden !== "unplaced", patchAlways: over.patchAlways ?? false, accessNone, form: over.form === "other" ? undefined : over.form ?? "full" });
     return typeof r === "string" ? r : "refuse";
   };
   const versions = [undefined, "2.0", "3.0d", "3.0f", "4.0", "5.0", "5.7.2", "6.0", "0.0"];
@@ -147,7 +148,10 @@ test('System B "Background": the template in the full form, as far as ETS full d
   // Every other version refuses; none is ever written at the default.
   for (const hidden of ["rejected", "skipped", "unplaced"] as const) for (const none of [false, true]) for (const v of versions) expect(rule(v, hidden, none)).not.toBe("default");
   for (const v of versions) for (const hidden of ["rejected", "skipped", "unplaced"] as const) {
-    expect(rule(v, hidden, false, { fullForm: false })).toBe("refuse");
+    expect(rule(v, hidden, false, { form: "other" })).toBe("refuse");
+    // A download of changes: shown with MinEtsVersion 4, in a branch not taken.
+    for (const none of [false, true]) expect([v, hidden, none, rule(v, hidden, none, { form: "changes" })]).toEqual([v, hidden, none, v === "4.0" && (hidden === "rejected" || (hidden === "skipped" && !none)) ? "template" : "refuse"]);
+    expect(rule(v, hidden, false, { form: "changes", preferPartial: true })).toBe("refuse");
     expect(rule(v, hidden, false, { preferPartial: true })).toBe("refuse");
     expect(rule(v, hidden, false, { option: "All" })).toBe("refuse");
   }
@@ -157,25 +161,81 @@ test('System B "Background": the template in the full form, as far as ETS full d
 });
 
 describe("System B: the relative segment", () => {
-  test('"Background": the full form keeps a hidden parameter at the template, not owned; the other forms refuse and say why', () => {
-    // A template unlike both the default and the fill, so that leaving the byte is not mistaken for writing 00.
-    const cfg = app({ mask: "MV-07B0", minEts: "5.0", option: "Background", dataB64: "AFVVAA==" });
+  // A template unlike both the default and the fill, so that leaving the byte is not mistaken for writing 00.
+  const DATA = "AFVVAA==";
+
+  test('"Background": the full form leaves a hidden parameter at the template, not owned', () => {
+    const cfg = app({ mask: "MV-07B0", minEts: "5.0", option: "Background", dataB64: DATA });
     const t = fullForm(cfg);
     expect(hex(t)).toBe("01555504");
     expect(t.owned).toEqual([0xff, 0, 0, 0xff]);
-    // A value the project stores for the hidden parameter: refused where it is neither the default nor the template's.
-    const storing = (c: AppConfig, v: string) => buildRelativeSegmentTarget(c, new Map([[R(2), v]]), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
-    expect(() => storing(cfg, "77")).toThrow(refused(new RegExp(`${R(2)} at offset 1 .*the project stores another value`)));
-    for (const v of ["9", "85"]) expect(hex(storing(cfg, v))).toBe("01555504");
-    // Where the default is the template's byte, the stored value decides nothing, as under every other option.
-    expect(hex(storing(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", hidden: 0 }), "77"))).toBe("01000004");
-    expect(() => relative(cfg)).toThrow(refused(/writes the template over what the unit holds.*a full download is not refused for this; refusing to leave the device otherwise than ETS does$/));
+    expect(() => relative(cfg)).toThrow(refused(/a full download is not refused for this; refusing to write only the changes$/));
     expect(() => fullForm(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", preferPartial: true }))).toThrow(refused(/PreferPartialDownloadIfApplicationLoaded.*factory image/));
     // MinEtsVersion 4 shows the parameter in a branch not taken (P-3), not the one in no block (P-2).
     expect(hex(fullForm(app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0 })))).toBe("01000004");
     expect(() => fullForm(app({ mask: "MV-07B0", minEts: "4.0", option: "Background" }))).toThrow(refused(new RegExp(`${R(2)} at offset 1 .*"Background"`)));
     // A read-back takes neither for shown.
     expect(relative(cfg, true).hiddenRefused).toEqual(new Set([R(2), R(3)]));
+  });
+
+  test('"Background": a value stored for a hidden parameter, left out with MinEtsVersion 4, refused with another where a default is left out', () => {
+    const five = app({ mask: "MV-07B0", minEts: "5.0", option: "Background", dataB64: DATA });
+    expect(() => fullForm(five, [[R(2), "77"]])).toThrow(refused(new RegExp(`the project stores 77 for parameter ${R(2)} at offset 1`)));
+    // The default (also spelled otherwise) and the template's own value are no other value.
+    for (const v of ["9", "09", "85"]) expect(hex(fullForm(five, [[R(2), v]]))).toBe("01555504");
+    // Every default is the template's byte: nothing was refused before, and a stored value decides nothing.
+    expect(hex(fullForm(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", hidden: 0, branch: 0 }), [[R(2), "77"]]))).toBe("01000004");
+    // P-2's default is the template's, P-3's is not: P-3 is what the rule leaves out, P-2's value is unshown all the same.
+    expect(() => fullForm(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", hidden: 0 }), [[R(2), "77"]])).toThrow(refused(/the project stores 77/));
+    const four = app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0 });
+    expect(hex(fullForm(four, [[R(3), "77"]]))).toBe("01000004");
+    expect(hex(changes(four, [[R(3), "77"]]))).toBe("01000004");
+  });
+
+  test('"Background": a download of changes writes the template where the configuration hides a parameter', () => {
+    const cfg = app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0x55, dataB64: DATA });
+    const t = changes(cfg);
+    // P-3 rejected: written. P-2 in no block, its default the template's: its rule refuses, so its byte is left alone.
+    expect(hex(t)).toBe("01555504");
+    expect([t.owned, t.verify, t.hidden]).toEqual([[0xff, 0, 0xff, 0xff], [0xff, 0, 0xff, 0xff], [0, 0, 0xff, 0]]);
+    // Shown, it is a parameter like any other.
+    const shown = changes(cfg, [[R(1), "2"]]);
+    expect([hex(shown), shown.owned, shown.hidden]).toEqual(["02550304", [0xff, 0, 0xff, 0xff], [0, 0, 0, 0]]);
+    // Parameter/@Access="None" is written and not asserted.
+    const none = changes(app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0x55, dataB64: DATA, accessNone: true, patch: 0 }));
+    expect([none.owned[2], none.verify[2], none.hidden![2]]).toEqual([0xff, 0, 0xff]);
+    // Every other way to build the image leaves the byte alone or refuses.
+    expect(fullForm(cfg).owned).toEqual([0xff, 0, 0, 0xff]);
+    expect(() => relative(cfg)).toThrow(refused(new RegExp(R(3))));
+    for (const minEts of ["3.0d", "5.0", undefined]) expect(() => changes(app({ mask: "MV-07B0", minEts, option: "Background", hidden: 0x55, dataB64: DATA }))).toThrow(refused(/no capture shows what its download of changes writes there|no ETS download shows/));
+    expect(() => changes(app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0x55, dataB64: "AFVV" }))).toThrow(refused(new RegExp(R(3))));
+    expect(changes(app({ mask: "MV-07B0", minEts: "5.0", option: "None", hidden: 0 })).owned).toEqual([0xff, 0, 0, 0xff]);
+    // The flash's guard: a unit holding the template there passes, whatever its other bytes; another value is refused.
+    refuseHiddenTemplate(t, 0x4000, Buffer.from("77775577", "hex"));
+    expect(() => refuseHiddenTemplate(t, 0x4000, Buffer.from("01555404", "hex"))).toThrow(expect.objectContaining({ code: "PARAM_HIDDEN_BYTES_UNKNOWN", message: expect.stringMatching(/at 0x4002,/) }));
+  });
+
+  test('"Background": a download of changes writes the hidden bits of a byte an active parameter shares, and no others', () => {
+    // One byte of template 0xff: P-1 active in the high three bits, P-2 hidden in the next three, the last two no parameter's.
+    const cfgOf = (hiddenBit: number) => {
+      const at = (n: number, bit: number, value: number) => `<Parameter Id="${P(n)}" Name="p${n}" ParameterType="${A}_PT-3" Text="p${n}" Value="${value}"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="${bit}"/></Parameter>`;
+      return parseAppConfig(`<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+<ApplicationProgram Id="${A}" ApplicationNumber="1537" ApplicationVersion="1" MaskVersion="MV-07B0" MinEtsVersion="4.0" DefaultLanguage="en-US" Name="Bits">
+<Static><Code><RelativeSegment Id="${A}_RS-04-00000" Name="main" LoadStateMachine="4" Size="1" Offset="0"><Data>/w==</Data></RelativeSegment></Code>
+<ParameterTypes><ParameterType Id="${A}_PT-3"><TypeNumber SizeInBit="3" Type="unsignedInt" minInclusive="0" maxInclusive="7"/></ParameterType></ParameterTypes>
+<Parameters>${at(1, 0, 1)}${at(2, hiddenBit, 2)}</Parameters>
+<ParameterRefs><ParameterRef Id="${R(1)}" RefId="${P(1)}"/><ParameterRef Id="${R(2)}" RefId="${P(2)}"/></ParameterRefs>
+<Options DownloadInvisibleParameters="Background"/></Static>
+<Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main"><ParameterRefRef RefId="${R(1)}"/><choose ParamRefId="${R(1)}"><when test="2"><ParameterRefRef RefId="${R(2)}"/></when></choose></ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms></Manufacturer></ManufacturerData></KNX>`);
+    };
+    const cfg = cfgOf(3), t = changes(cfg);
+    expect([hex(t), t.owned, t.verify, t.hidden]).toEqual(["3f", [0b11111100], [0b11111100], [0b00011100]]);
+    expect(changes(cfg, [[R(1), "2"]]).hidden).toEqual([0]);
+    // Overlapping the active one by a bit, the hidden parameter has the other two: a changed active bit is no hidden one.
+    const over = changes(cfgOf(2));
+    expect([hex(over), over.owned, over.hidden]).toEqual(["3f", [0b11111000], [0b00011000]]);
   });
 
   test("no option, MinEtsVersion 5: every hidden parameter at its default, owned", () => {
@@ -531,7 +591,7 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
   });
 
   test("idle user-facing DefaultUnionParameter respects DownloadInvisibleParameters=\"None\" (rejected) and refuses unproven combinations", () => {
-    const mk = (opts: { option?: string; minEts?: string; rejected?: boolean; secondUnrejectedRef?: boolean; patchAlways?: boolean; val?: number; bits?: 4 | 8; raw?: boolean; dataless?: boolean; accessNone?: boolean; sibling?: number }) => {
+    const mk = (opts: { option?: string; minEts?: string; rejected?: boolean; secondUnrejectedRef?: boolean; patchAlways?: boolean; val?: number; bits?: 4 | 8; raw?: boolean; dataless?: boolean; accessNone?: boolean; sibling?: number; noDefault?: boolean }) => {
       const bits = opts.bits ?? 8;
       const typeRef = opts.raw ? `${A}_PT-RAW` : `${A}_PT-${bits}`;
       const val = opts.raw ? (opts.val === 0 ? "" : "AQID") : String(opts.val ?? (bits === 4 ? 10 : 9));
@@ -549,7 +609,7 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
 <Parameters>
   <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="0"/></Parameter>
   <Union SizeInBit="${opts.raw ? 64 : 8}"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/>
-    <Parameter Id="${P(2)}" Name="u1" ParameterType="${typeRef}"${opts.patchAlways ? ' LegacyPatchAlways="true"' : ""} Text="u1" Value="${val}" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+    <Parameter Id="${P(2)}" Name="u1" ParameterType="${typeRef}"${opts.patchAlways ? ' LegacyPatchAlways="true"' : ""} Text="u1" Value="${val}" Offset="0" BitOffset="0"${opts.noDefault ? "" : ' DefaultUnionParameter="true"'}/>
     ${opts.sibling !== undefined ? `<Parameter Id="${P(3)}" Name="u2" ParameterType="${typeRef}" Text="u2" Value="${opts.sibling}" Offset="0" BitOffset="0"/>` : ""}
   </Union>
 </Parameters>
@@ -580,21 +640,22 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
     // "Background" in the full form: the template for a user-facing default in a rejected branch, nothing else.
     const background = fullForm(mk({ option: "Background", minEts: "5.0", rejected: true }));
     expect([hex(background), background.owned]).toEqual(["0100", [0xff, 0]]);
-    expect(() => buildRelativeSegmentTarget(mk({ option: "Background", minEts: "5.0", rejected: true }), new Map([[R(2), "7"]]), 4, { ownIdleUnionDefaults: true, fullForm: true }))
-      .toThrow(refused(/the project stores another value/));
-    // A value stored on another member of the idle union lies on the same bits (default 0, the template's, or not).
-    for (const sibling of [0, 3]) {
-      const union = mk({ option: "Background", minEts: "5.0", rejected: true, sibling });
-      expect(hex(fullForm(union))).toBe("0100");
-      const storing = (v: string, cfg = union) => buildRelativeSegmentTarget(cfg, new Map([[R(3), v]]), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
-      expect(() => storing("7")).toThrow(refused(new RegExp(`${R(3)} .*the project stores another value`)));
-      for (const v of ["0", String(sibling)]) expect(hex(storing(v))).toBe("0100");
-      expect(hex(storing("7", mk({ option: "None", minEts: "5.0", rejected: true, sibling })))).toBe("0100");
-    }
     for (const minEts of ["3.0d", "4.0", "5.0"]) expect(() => fullForm(mk({ option: "Background", minEts, rejected: true, accessNone: true }))).toThrow(refused(/hidden Access="None" union default/));
     expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: false }))).toThrow(refused(/hidden union default.*"Background"/));
     expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: true, secondUnrejectedRef: true }))).toThrow(refused(/hidden union default.*"Background"/));
     expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: true, patchAlways: true }))).toThrow(refused(/LegacyPatchAlways union default/));
+    // A value stored on any member, whatever its own default. A union without a DefaultUnionParameter writes none, so it
+    // refuses nothing by itself.
+    for (const sibling of [0, 3]) for (const noDefault of [false, true]) {
+      const union = (minEts: string, option = "Background") => mk({ option, minEts, rejected: true, sibling, noDefault });
+      expect(hex(fullForm(union("5.0")))).toBe("0100");
+      if (!noDefault) expect(() => fullForm(union("5.0"), [[R(3), "7"]])).toThrow(refused(new RegExp(`the project stores 7 for parameter ${R(3)}`)));
+      for (const v of ["0", String(sibling)]) expect(hex(fullForm(union("5.0"), [[R(3), v]]))).toBe("0100");
+      expect(hex(fullForm(union("4.0"), [[R(3), "7"]]))).toBe("0100");
+      const t = changes(union("4.0"), [[R(3), "7"]]);
+      expect([hex(t), t.owned, t.hidden]).toEqual(["0100", [0xff, 0xff], [0, 0xff]]);
+      expect(hex(fullForm(union("5.0", "None"), [[R(3), "7"]]))).toBe("0100");
+    }
     expect(() => relative(mk({ minEts: "4.0", rejected: true }))).toThrow(refused(/hidden union default.*MinEtsVersion "4\.0"/));
     expect(() => relative(mk({ minEts: "3.0f", rejected: true }))).toThrow(refused(/MinEtsVersion "3\.0f"/));
     expect(() => relative(mk({ rejected: true }))).toThrow(refused(/MinEtsVersion not declared/));
@@ -1023,6 +1084,8 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
     expect(() => relative(mkMod({ minEts: "" }))).toThrow(refused(/module-instance.*MinEtsVersion not declared/));
     expect(() => relative(mkMod({ option: "None", placement: "unplaced" }))).toThrow(refused(/module-instance.*"None"/));
     expect(() => relative(mkMod({ option: "Background", placement: "skipped" }))).toThrow(refused(/module-instance.*"Background"/));
+    // No capture shows a download of changes of an application with modules: nothing hidden is written in one.
+    expect(buildRelativeSegmentTarget(mkMod({ option: "Background", minEts: "4.0", placement: "rejected" }), new Map(), 4, { ownIdleUnionDefaults: true, form: "changes" })!.hidden!.every((h) => h === 0)).toBe(true);
     expect(() => relative(mkMod({ option: "Background", placement: "unplaced" }))).toThrow(refused(/module-instance.*"Background"/));
     // Dataless fullFill=0xFF refuses unplaced default 0 under "None" (0x00 != 0xFF).
     expect(() => relative(mkMod({ option: "None", placement: "unplaced", val: 0, dataless: true }), false, 0xff)).toThrow(refused(/module-instance/));

@@ -201,7 +201,7 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
       expect(d.loadedImage).toBe(tag.match(/\bLoadedImage="([^"]+)"/)?.[1]);
       expect(d.checkSums).toBe(tag.match(/\bCheckSums="([^"]+)"/)?.[1]);
     }
-    expectNoMismatch(countMismatches([{ what: "devices with ETS's download record", found: withRecord.length, pinned: 781, byProject: tally(withRecord.map((w) => w.project)) }]));
+    expectNoMismatch(countMismatches([{ what: "devices with ETS's download record", found: withRecord.length, pinned: 793, byProject: tally(withRecord.map((w) => w.project)) }]));
     expect(all.filter(({ d }) => !d.loadedImage && d.etsLoaded.application).length).toBeGreaterThan(100);
   });
 
@@ -481,12 +481,12 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
     // The named lists are held to the canonical form too: sorted, one line per entry, the plural right.
     expect(counted(found.map((f) => f.what))).toEqual(pinnedDeviations);
     expect(counted(notCompared.map((f) => f.what))).toEqual(NOT_COMPARED);
-    // 707 compared records of 244 distinct device states (678615 bytes) across 781 records in all corpus projects
-    // (781 = 707 compared + 74 not compared: 18 not loaded, 56 refused).
+    // 719 compared records of 252 distinct device states (680411 bytes) across 793 records in all corpus projects
+    // (793 = 719 compared + 74 not compared: 18 not loaded, 56 refused).
     const pinned: PinnedCount[] = [
-      { what: "compared records", found: comparedIn.length, pinned: 707, byProject: tally(comparedIn) },
-      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 244, byProject: tally(distinctIn) },
-      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 678615, byProject: bytesIn },
+      { what: "compared records", found: comparedIn.length, pinned: 719, byProject: tally(comparedIn) },
+      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 252, byProject: tally(distinctIn) },
+      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 680411, byProject: bytesIn },
     ];
     expectNoMismatch(countMismatches(pinned));
   }, TIMEOUT);

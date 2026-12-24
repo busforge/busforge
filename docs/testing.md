@@ -1136,6 +1136,23 @@ product gives that ETS contradicts is not overwritten). A catalogue row's unit l
 `row <application id> … --learned-from <ETS6.log>` (repeatable, in order) builds its unit with what each
 earlier run's ETS6.log required.
 
+**Several downloads into one unit.** `row ... --hold` leaves its simulator running once ETS completed the
+download. The device is then configured in ETS by hand (`xdo`, `type`, `shot`), and each step downloads it again
+into the unit as the steps before left it:
+
+```bash
+BUSFORGE_CORPUS=... bun run tools/ets-driver.ts step <row dir> <out dir> --keys ctrl+d
+BUSFORGE_CORPUS=... bun run tools/ets-driver.ts step <row dir> <out dir> --keys ctrl+alt+shift+d --application
+bun run tools/ets-driver.ts release <row dir>
+```
+
+The first is ETS's partial download, the second the application download. A step writes a row's files, its logs cut
+to that download; `release` stops the simulator and writes the whole chain's logs and packet capture beside the first
+row. A partial download with nothing to write ends without a load task, and the step fails after its time limit.
+A chain lies in the corpus under `captures/ets-chains/<application id>/<step>/`, and `tools/ets-chain.test.ts` runs
+Busforge's full download, parameter flash and structural flash through the same steps into a fresh unit and compares
+every byte written after each.
+
 ### Unattended batches
 
 `batch` runs the rows of the catalogue list (below) one after the other, each as `row` runs it (except catalogue-unit

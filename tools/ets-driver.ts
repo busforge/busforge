@@ -6,6 +6,9 @@
 //     [--simulator 127.0.0.1:3701] [--project "Busforge Sweep"] [--password-env <VAR>] [--configured] \
 //     [--out <dir>] [--stop-sim-after <frames>] [--wrong-interface <host:port>] [--sim-override <object>/<PID>=<hex>]... \
 //     [--donor <unit>] [--learned-from <ETS6.log>]...       (the last two for an application without an own unit)
+//     [--hold]                                              (the simulator stays, for `step`)
+//   BUSFORGE_CORPUS=... bun run tools/ets-driver.ts step <row dir> <out dir> --keys <xdotool key> [--application]
+//   bun run tools/ets-driver.ts release <row dir>
 //   BUSFORGE_CORPUS=... bun run tools/ets-driver.ts same <ets.log> <ets.log> <unit> [<from>]   two runs, frame by frame
 //   BUSFORGE_CORPUS=... bun run tools/ets-driver.ts rerun-identity <row dir> <unit>       the identity loop
 //   bun run tools/ets-driver.ts import <project.knxproj> [--password-env <VAR>]   into ETS (as a copy where it
@@ -38,6 +41,12 @@
 // ets.pcapng (every frame between ETS and the simulator's proxy; ets.log.dumpcap.txt the capture's output),
 // ets6.log.txt (ETS6.log from the row's start),
 // export.knxproj.
+//
+// A CHAIN of downloads into one unit: `row ... --hold` leaves its simulator running once the row's download is through.
+// The device is then configured in ETS by hand (xdo, type, shot), and `step` starts the partial download by its shortcut
+// (--keys; --application: the application download) and writes a row's files for it into <out dir>, its logs cut to that
+// download. The unit keeps its state between the steps. `release` stops the simulator and writes the whole chain's logs
+// and packet capture into the row's directory as chain.*.
 //
 // Every row is judged by ETS6.log (etsOutcome): a download that connected to anything but the simulator is
 // driver-failed. A product whose plug-ins need ETS's compatibility mode (which does not run under Wine) ends
@@ -2080,6 +2089,8 @@ interface RowOptions {
   // A catalogue unit's donor where not its rule's, and the ETS6.log files of the earlier runs the identity loop
   // learns from, in order.
   donor?: string; learnedFrom: string[];
+  // The simulator stays running after a download ETS completed, for further downloads (chainStep).
+  hold?: boolean;
   // A failure made on purpose once the project is compressed (batch --inject-kill, --inject-dialog).
   inject?: "kill" | "dialog";
   // The row's manufacturer's name, which tells catalogue rows of one application number and version apart where
@@ -2300,6 +2311,20 @@ async function runRow(o: RowOptions): Promise<RowRun> {
     // or permanent refusal yet; one that has keeps it (a paused batch stays paused, a driver-refused row stays
     // driver-refused), the stop's failure written beside it.
     const stops: string[] = [];
+    if (o.hold && sim && outcome?.kind === "completed") {
+      try {
+        cutSimLogs(Number(portText), dir, { log: 0, sim: 0 });
+        writeFileSync(join(dir, HELD_FILE), JSON.stringify({ project: o.project, simulator: owned(`sim-${portText}.pids`) }) + "\n");
+        console.log(`the simulator stays on ${o.simulator}, for the next step`);
+        sim = null;
+      } catch (e) {
+        const why = `the simulator is not held: ${e instanceof Error ? e.message : String(e)}`;
+        writeFileSync(join(dir, "driver-failed.txt"), `${why}\n`, { flag: "a" });
+        console.error(why);
+        outcome = { kind: "driver-failed", why };
+        failure = classifyFailure(why);
+      }
+    }
     for (const x of [sim, wrong]) if (x) await x.stop().catch((e) => { stops.push(e instanceof Error ? e.message : String(e)); });
     s.clean();
     rmSync(product, { force: true });
@@ -2315,6 +2340,89 @@ async function runRow(o: RowOptions): Promise<RowRun> {
   const refusals = simRefusals(readFileSync(`${log}.sim.txt`, "utf8"));
   if (refusals.length) console.log(`the simulator refused ${refusals.length}: ${refusals[0]}`);
   return { dir, outcome: outcome ?? fail("the row ended without an outcome"), minutes: (Date.now() - t0) / 60_000, failure, recovered, restartedEts, unit, catalogueSpec, simRefusals: refusals, ...(ia ? { ia } : {}) };
+}
+
+// ---- a chain of downloads into one unit ----
+
+// Beside a held row: its project and its simulator's process, so that a step or release takes no later row's on the port.
+const HELD_FILE = "held.json";
+function heldRow(rowDir: string, mustRun = true): { row: RowSpec; port: number; project: string } {
+  const row = JSON.parse(readFileSync(join(rowDir, ROW_FILES.row), "utf8")) as RowSpec;
+  const held = JSON.parse(readFileSync(join(rowDir, HELD_FILE), "utf8")) as { project: string; simulator: Owned[] };
+  const port = Number(row.simulator.split(":")[1]);
+  const running = owned(`sim-${port}.pids`);
+  if ((mustRun || running.length) && !held.simulator.every((h) => running.some((x) => JSON.stringify(x) === JSON.stringify(h)))) fail(`the simulator held for ${rowDir} no longer runs on ${row.simulator}`);
+  return { row, port, project: held.project };
+}
+
+// How many lines the logs of the simulator held on `port` have.
+const simLogLines = (port: number) => {
+  const [log, sim] = remote(`cd ${q(`${host().state}/sim-${port}`)} && wc -l < ${ROW_FILES.ets} && wc -l < ${ROW_FILES.etsSim}`).trim().split(/\s+/).map(Number);
+  return { log, sim };
+};
+// What the logs of the simulator held on `port` gained after `from`, as a row's files in `dir`.
+function cutSimLogs(port: number, dir: string, from: { log: number; sim: number }): void {
+  const h = host();
+  for (const [file, n] of [[ROW_FILES.ets, from.log], [ROW_FILES.etsSim, from.sim]] as const) writeFileSync(join(dir, file), ssh(`tail -n +${n + 1} ${q(`${h.state}/sim-${port}/${file}`)}`, ""));
+}
+
+// Another download of the held row's device, as ETS's project configures it now, into the same simulated unit.
+async function chainStep(rowDir: string, out: string, keys: string, form: "Application" | "Partial"): Promise<EtsOutcome> {
+  const { row, port, project } = heldRow(rowDir);
+  const { ia } = JSON.parse(readFileSync(join(rowDir, ROW_FILES.configuration), "utf8")) as RowConfiguration;
+  if (existsSync(out) && readdirSync(out).length) throw new Error(`${out} exists and is not empty: a step is written once`);
+  const s = new Screen(out);
+  try {
+    await up();
+    await openProject(s, project);
+    settled(s, out, "the step");
+    await showTopology(s);
+    step("interface");
+    await selectInterface(s, row.simulator);
+    const dev = await lineDeviceRow(s);
+    click(dev.cx, dev.cy);
+    await sleep(1500);
+    await checkAddress(s, ia);
+    settled(s, out, "download");
+    step("download");
+    const from = simLogLines(port), started = etsClock();
+    key(keys);
+    for (let i = 0; !etsLogHas(started, `StartLoadDevice(${form}) ${ia} `); i++) {
+      await downloadDialogs(s, out, "the download's start");
+      if (i === 15) fail(`ETS did not start the ${form.toLowerCase()} download of ${ia} within 30 s of ${keys}`);
+      await sleep(2000);
+    }
+    const until = Date.now() + 300_000;
+    while (!etsLogHas(started, `End LoadApplicationProgram ${ia} `) && !etsLogHas(started, "Knx.Ets.Hawk.LoadDeviceTask - ", ETS_TASK_FAILED)) {
+      await downloadDialogs(s, out, "the download's end");
+      if (Date.now() > until) fail(`ETS did not end the download of ${ia} within 300 s`);
+      await sleep(2000);
+    }
+    // ETS closes every connection of the download after the task; the cut is whole then.
+    for (let i = 0; ; i++) {
+      cutSimLogs(port, out, from);
+      const text = readFileSync(join(out, ROW_FILES.ets), "utf8"), n = (svc: string) => text.split("\n").filter((l) => l.includes(` ${svc} `)).length;
+      if (n("CONNECT_RES") > 0 && n("DISCONNECT_RES") >= n("CONNECT_RES")) break;
+      if (i === 30) fail("ETS did not close its connections within 15 s of the download's end");
+      await sleep(500);
+    }
+    etsLogSince(started, join(out, ROW_FILES.ets6log));
+    const outcome = etsOutcome(readFileSync(join(out, ROW_FILES.ets6log), "latin1"), ia, row.simulator, form);
+    if (outcome.kind !== "completed") { keepScreen(join(out, "failure.png"), undefined, outcome.why); return outcome; }
+    step("export");
+    await exportProject(s, project, join(out, "export.knxproj"), undefined);
+    const application = deviceApplication(loadKnxproj(readFileSync(join(out, "export.knxproj")), undefined, "export").devices.find((d) => d.ia === ia) ?? fail(`the export holds no device ${ia}`));
+    writeRow(out, row.unit, row.simulator, application, ia, undefined, true);
+    return outcome;
+  } finally { s.clean(); }
+}
+
+// The simulator of a held row stopped, the whole chain's logs and packet capture written beside the row's own files.
+async function releaseChain(rowDir: string): Promise<void> {
+  const { port } = heldRow(rowDir, false), dir = `${host().state}/sim-${port}`;
+  await stopOwned(`sim-${port}.pids`);
+  await stopOwned(`sim-${port}-capture.pids`);
+  for (const [file, to] of simRowFiles(ROW_FILES.ets, join(rowDir, "chain.log"))) writeFileSync(to, ssh(`cat ${q(`${dir}/${file}`)}`, ""));
 }
 
 // ---- the batch ----
@@ -2866,11 +2974,12 @@ const DEFAULT_SIMULATOR = "127.0.0.1:3701", DEFAULT_PROJECT = "Busforge Sweep";
 function rowOptions(args: string[]): RowOptions {
   const [unit, variant] = args;
   if (!unit || !variant || unit.startsWith("--") || variant.startsWith("--")) throw new Error("usage: bun run tools/ets-driver.ts row <unit> <variant> --order <order number> [...] (see the file's head)");
-  const o = parseOptions(args.slice(2), ["order", "simulator", "project", "password-env", "out", "stop-sim-after", "wrong-interface", "donor"], ["sim-override", "learned-from"], ["configured"]);
+  const o = parseOptions(args.slice(2), ["order", "simulator", "project", "password-env", "out", "stop-sim-after", "wrong-interface", "donor"], ["sim-override", "learned-from"], ["configured", "hold"]);
   const stop = o.one("stop-sim-after");
   if (stop !== undefined && !/^[1-9]\d*$/.test(stop)) throw new Error(`--stop-sim-after ${stop} is no frame count`);
+  if (o.flag("hold") && o.one("password-env") !== undefined) throw new Error("--hold takes a project without a password: its steps export it without one");
   return {
-    unit, variant, configured: o.flag("configured"), orderNumber: o.one("order"), simulator: endpoint("simulator", o.one("simulator")) ?? DEFAULT_SIMULATOR,
+    unit, variant, configured: o.flag("configured"), hold: o.flag("hold"), orderNumber: o.one("order"), simulator: endpoint("simulator", o.one("simulator")) ?? DEFAULT_SIMULATOR,
     project: o.one("project") ?? DEFAULT_PROJECT, passwordEnv: o.one("password-env"), out: o.one("out"),
     stopSimAfter: stop === undefined ? undefined : Number(stop), wrongInterface: endpoint("wrong-interface", o.one("wrong-interface")), simOverrides: o.all("sim-override"),
     donor: o.one("donor"), learnedFrom: o.all("learned-from"),
@@ -2965,8 +3074,21 @@ async function main(): Promise<number> {
     console.log(`${r.dir}: ${r.outcome.kind}${"why" in r.outcome ? `: ${r.outcome.why}` : ""} (${r.minutes.toFixed(1)} min)`);
     return r.outcome.kind === "completed" ? 0 : 1;
   }
+  if (cmd === "step") {
+    const usage = "usage: bun run tools/ets-driver.ts step <row dir> <out dir> --keys <xdotool key> [--application]";
+    if (rest.length < 2 || rest.slice(0, 2).some((a) => a.startsWith("--"))) throw new Error(usage);
+    const o = parseOptions(rest.slice(2), ["keys"], [], ["application"]);
+    const outcome = await chainStep(rest[0], rest[1], o.one("keys") ?? fail(usage), o.flag("application") ? "Application" : "Partial");
+    console.log(`${rest[1]}: ${outcome.kind}${"why" in outcome ? `: ${outcome.why}` : ""}`);
+    return outcome.kind === "completed" ? 0 : 1;
+  }
+  if (cmd === "release") {
+    if (rest.length !== 1) throw new Error("usage: bun run tools/ets-driver.ts release <row dir>");
+    await releaseChain(rest[0]);
+    return 0;
+  }
   if (cmd === "batch") return await runBatch(batchOptions(rest));
-  throw new Error("usage: bun run tools/ets-driver.ts row|batch|same|rerun-identity|import|delete|catalogue-download|up|down|shot|words|xdo|type ... (see the file's head)");
+  throw new Error("usage: bun run tools/ets-driver.ts row|step|release|batch|same|rerun-identity|import|delete|catalogue-download|up|down|shot|words|xdo|type ... (see the file's head)");
 }
 
 if (import.meta.main) {

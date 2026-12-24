@@ -124,19 +124,15 @@ depends on is hardware-proven.
   System 7 `"Background"`, refused for unproven combinations such as `Access="None"` without the
   option, `LegacyPatchAlways`, `TypeColor`, `TypeRawData`, or `MinEtsVersion` below 5). Idle unions
   in module instances remain unowned because no capture covers them yet.
-- **Hidden parameters under System B `"Background"` outside the full form.** ETS's download into the
-  loaded application writes the hidden parameters' template bytes over what the unit holds
-  (`M-0004_A-1111-12-8CCD-O000A`, `M-0022_A-20D3-11-4134-O000A`, `M-0216_A-0001-01-9381`, and
-  `M-00A7_A-2101-10-A85C`, whose stamps did not match ETS's record). Busforge refuses its
-  parameter flash, structural flash and partial form where a plain hidden default differs from the
-  template. Lifting that takes writing those template bytes, and an ETS capture of a parameter change on
-  such an application with matching stamps. Module-instance parameters in a rejected branch and hidden
-  parameters whose default equals the template are not refused there, so a value a former configuration
-  left in their bytes stays on the unit where ETS resets it.
-- **A stored value of a hidden parameter under System B `"Background"`.** No capture is of a
-  project that stores another value than the default for a hidden plain parameter or a member of an idle union.
-  Where the default differs from the template, the full download of such a project is refused; one ETS full
-  download with such a value settles it. Module-instance parameters are not checked for it.
+- **Hidden parameters under System B `"Background"` where no partial download is captured.** ETS's partial
+  download is shown with `MinEtsVersion` 4, a `<Data>` over the whole segment, no modules and no
+  `PreferPartialDownloadIfApplicationLoaded`. Elsewhere the parameter flash and the structural flash are refused
+  where a hidden plain default differs from the template. Where none does they run, and a value a former configuration
+  left in hidden bytes stays on the unit, where ETS presumably resets it; so does one in the bytes of a hidden
+  `TypeRawData`, of a module-instance parameter in a rejected branch, or of a parameter R14 refuses with
+  `MinEtsVersion` 4. With another `MinEtsVersion` than 4 the full
+  download is refused where a project stores another value than the default for a hidden parameter. A chain of ETS
+  downloads (`tools/ets-driver.ts row --hold`, `step`) of such an application settles each.
 - **Hidden `LegacyPatchAlways` parameters in a rejected branch under System B `"Background"`.** Two
   captured full downloads write them at their default (`M-006B_A-106C-30-08E8-O00C9`,
   `M-0088_A-1087-10-2458-O00C9`, `MinEtsVersion` 5.0); Busforge refuses them.
