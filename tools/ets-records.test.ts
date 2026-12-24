@@ -44,14 +44,12 @@ const NOT_COMPARED = [
   "M-0004_A-1151-22-3144-O000A refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-0004_A-7072-21-99A7-O000A not loaded: links (1 project)",
   "M-0004_A-7072-21-99A7-O000A not loaded: parameters (2 projects)",
-  "M-0006_A-C016-10-A81B-O00C5 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-11-8BA5-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-12-4894-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C017-13-2D41-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0006_A-C020-11-7AE2-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0009_A-20D0-11-5704-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0009_A-2148-20-A35F-O0073 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
-  "M-000C_A-1841-10-5CEF-O0064 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-20D3-11-4134-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-20D4-11-FFF7-O000A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0022_A-2101-10-E951-O00A7 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
@@ -64,14 +62,9 @@ const NOT_COMPARED = [
   "M-0073_A-204E-10-1232 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0073_A-205D-11-81F8 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0073_A-205E-12-E734 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0083_A-0004-32-A137 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0083_A-0005-32-5189 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0085_A-002B-21-4744 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0085_A-003F-11-70F8 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0085_A-0072-30-69AA not loaded: links (13 projects)",
   "M-0088_A-1087-10-2458-O00C9 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-008B_A-2151-11-5B8A-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
-  "M-008F_A-0002-01-4BA3 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00A7_A-2101-10-A85C refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00A7_A-2103-10-DB2A refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-00A7_A-2105-10-02A4 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
@@ -84,19 +77,15 @@ const NOT_COMPARED = [
   "M-011E_A-2151-10-2E64-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-011E_A-BCC1-10-3D23 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-011E_A-BCC2-10-A0A3 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-011F_A-0694-10-F07A-O0083 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0148_A-0001-20-A670-O0148 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-0148_A-0001-30-2E6A-O0148 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-015A_A-A020-16-2D40-O00F4 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-015A_A-A021-16-0A26-O00F4 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0160_A-022B-10-BCA2-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-204C-11-0367-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-2175-11-4D89-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-21A4-11-91C5-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-018D_A-2224-11-6992-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-0191_A-0001-20-D3CF refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0196_A-0094-10-C108 refused: PARAM_BYTE_ORDER_UNSUPPORTED (1 project)",
-  "M-01B9_A-004A-10-6D2B-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-01C6_A-0120-11-6BC4 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-01C6_A-0208-10-D341 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-01C6_A-0911-10-7950-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
@@ -104,21 +93,14 @@ const NOT_COMPARED = [
   "M-01C8_A-0021-13-5743 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-01C8_A-0022-13-0603 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
   "M-01E6_A-2330-10-A436-O0073 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-01F9_A-0001-01-E827 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-0216_A-0001-01-9381 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-024A_A-0001-10-AFD5 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
   "M-0263_A-1050-10-BC0D-O0072 refused: COM_OBJECT_TABLE_EMPTY (1 project)",
-  "M-028D_A-0033-10-E3EE-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-028D_A-0043-10-2472-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-028D_A-0055-10-2043-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
-  "M-02C0_A-0001-11-ADD1 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-02D2_A-0001-11-F9F9 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-02D2_A-0021-13-13E9-O01C8 refused: LOAD_PROCEDURE_SIZE_MISMATCH (1 project)",
-  "M-02EB_A-0043-10-3C13-O0085 refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
   "M-02F5_A-0001-11-B584 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-02F5_A-0002-10-01DF refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
   "M-02F5_A-0002-11-57D2 refused: FULL_DOWNLOAD_SEGMENT_UNKNOWN (1 project)",
-  "M-035D_A-2002-10-DC1B refused: PARAM_HIDDEN_UNSUPPORTED (1 project)",
 ];
 
 // A moved count fails naming the corpus projects whose devices make it up (tools/ets-records.ts).
@@ -499,12 +481,12 @@ corpusDescribe("ETS's download record in the corpus projects", () => {
     // The named lists are held to the canonical form too: sorted, one line per entry, the plural right.
     expect(counted(found.map((f) => f.what))).toEqual(pinnedDeviations);
     expect(counted(notCompared.map((f) => f.what))).toEqual(NOT_COMPARED);
-    // 689 compared records of 226 distinct device states (629105 bytes) across 781 records in all corpus projects
-    // (781 = 689 compared + 92 not compared: 18 not loaded, 74 refused).
+    // 707 compared records of 244 distinct device states (678615 bytes) across 781 records in all corpus projects
+    // (781 = 707 compared + 74 not compared: 18 not loaded, 56 refused).
     const pinned: PinnedCount[] = [
-      { what: "compared records", found: comparedIn.length, pinned: 689, byProject: tally(comparedIn) },
-      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 226, byProject: tally(distinctIn) },
-      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 629105, byProject: bytesIn },
+      { what: "compared records", found: comparedIn.length, pinned: 707, byProject: tally(comparedIn) },
+      { what: "distinct device states, each counted for the first project that shows it", found: distinctIn.length, pinned: 244, byProject: tally(distinctIn) },
+      { what: "bytes ETS marks as its own, over the distinct device states", found: [...bytesIn.values()].reduce((n, b) => n + b, 0), pinned: 678615, byProject: bytesIn },
     ];
     expectNoMismatch(countMismatches(pinned));
   }, TIMEOUT);

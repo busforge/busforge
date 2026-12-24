@@ -220,10 +220,16 @@ describe("a sweep row's run", () => {
     expect([...run(true).memory]).toEqual([[0x4000, 0x00], [0x4001, 0x00], [0x4002, 0x00], [0x4003, 0x00]]);
     expect([...run(false).memory]).toEqual([[0x4000, 0xaa], [0x4001, 0x00], [0x4002, 0x00], [0x4003, 0x00]]);
     expect(compareRuns(run(true), run(false))[0]).toBe("memory 0x4000: ETS 00, Busforge aa");
-    // Without the table reference the fill cannot be placed: the run is read, its comparison refused.
+    // Without the table reference the fill is placed where the unit reported the segment to the other run, which
+    // allocated it alike; where that one shows none either, or allocated otherwise, the comparison is refused.
     const unplaced = runState(capture(line("ETS->BRIDGE", "80"), line("ETS->BRIDGE", "43d704051001030b000000040100")), "ETS", DEV, "MV-07B0");
-    expect(unplaced.unplaced).toEqual(["object 4 allocated with fill 00, at no table reference the run shows"]);
-    expect(() => compareRuns(unplaced, run(true))).toThrow(/ETS's run cannot be compared: object 4 allocated with fill 00/);
+    expect(unplaced.unplaced).toEqual([{ lsm: 4, size: 4, fill: 0 }]);
+    expect(compareRuns(unplaced, run(true)).filter((d) => d.startsWith("memory"))).toEqual([]);
+    expect(compareRuns(unplaced, run(false))[0]).toBe("memory 0x4000: ETS 00, Busforge aa");
+    expect(unplaced.memory.size).toBe(0);
+    expect(() => compareRuns(unplaced, unplaced)).toThrow(/ETS's run cannot be compared: object 4 allocated with fill 00/);
+    const otherSize = runState(capture(line("ETS->BRIDGE", "80"), line("ETS->BRIDGE", "43d704051001030b000000050100")), "ETS", DEV, "MV-07B0");
+    expect(() => compareRuns(otherSize, run(true))).toThrow(/ETS's run cannot be compared/);
   });
 
   test("takes a state the unit reported to one run only for that run's read, not for a difference", () => {

@@ -12,7 +12,7 @@ const R = (n: number) => `${A}_P-${n}_R`;
 
 // P-1 shown (default 1); P-2 in no block; P-3 only in the branch `when test="2"` of a choose on P-1, which the
 // defaults reject; P-4 LegacyPatchAlways in no block. Four bytes of template, all zero.
-function app(opts: { mask: "MV-07B0" | "MV-0705"; minEts?: string; option?: string; hidden?: number; branch?: number; patch?: number; secondRef?: boolean; colour?: boolean; overlap?: number; accessNone?: boolean; refAccessNone?: boolean; dataB64?: string }): AppConfig {
+function app(opts: { mask: "MV-07B0" | "MV-0705"; minEts?: string; option?: string; hidden?: number; branch?: number; patch?: number; secondRef?: boolean; colour?: boolean; overlap?: number; accessNone?: boolean; refAccessNone?: boolean; dataB64?: string; preferPartial?: boolean }): AppConfig {
   const seg = opts.mask === "MV-07B0" ? `${A}_RS-04-00000` : `${A}_AS-0100`;
   const mem = (offset: number) => `<Memory CodeSegment="${seg}" Offset="${offset}" BitOffset="0"/>`;
   const pAcc = opts.accessNone ? ' Access="None"' : "";
@@ -30,7 +30,7 @@ function app(opts: { mask: "MV-07B0" | "MV-0705"; minEts?: string; option?: stri
 <ParameterTypes><ParameterType Id="${A}_PT-8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="255"/></ParameterType><ParameterType Id="${A}_PT-C"><TypeColor ColorSpace="RGB"/></ParameterType></ParameterTypes>
 <Parameters>${param(1, 1)}${param(2, opts.hidden ?? 9, pAcc)}${param(3, opts.branch ?? 3, pAcc)}${param(4, opts.patch ?? 4, `${pAcc} LegacyPatchAlways="true"`)}${opts.overlap !== undefined ? `<Parameter Id="${P(6)}" Name="p6" ParameterType="${A}_PT-8" Text="p6" Value="${opts.overlap}">${mem(1)}</Parameter>` : ""}${opts.colour ? `<Parameter Id="${P(5)}" Name="p5" ParameterType="${A}_PT-C" Text="p5" Value="#000000"><Memory CodeSegment="${seg}" Offset="1" BitOffset="0"/></Parameter>` : ""}</Parameters>
 <ParameterRefs>${[1, 2, 3, 4, ...(opts.colour ? [5] : []), ...(opts.overlap !== undefined ? [6] : [])].map((n) => `<ParameterRef Id="${R(n)}" RefId="${P(n)}"${n > 1 && n <= 4 ? rAcc : ""}/>`).join("")}${opts.secondRef ? `<ParameterRef Id="${R(3)}2" RefId="${P(3)}"/>` : ""}</ParameterRefs>
-${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
+${opts.option || opts.preferPartial ? `<Options${opts.option ? ` DownloadInvisibleParameters="${opts.option}"` : ""}${opts.preferPartial ? ' PreferPartialDownloadIfApplicationLoaded="true"' : ""}/>` : ""}
 </Static>
 <Dynamic><ChannelIndependentBlock><ParameterBlock Id="${A}_PB-1" Name="main" Text="Main">
 <ParameterRefRef RefId="${R(1)}"/>
@@ -41,6 +41,7 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
 
 const relative = (cfg: AppConfig, skip = false, fullFill?: number) =>
   buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, ...(skip ? { textRefusals: "skip" as const } : {}), ...(fullFill !== undefined ? { fullFill } : {}) })!;
+const fullForm = (cfg: AppConfig) => buildRelativeSegmentTarget(cfg, new Map(), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
 const absolute = (cfg: AppConfig, skip = false) => buildAbsoluteSegmentTargets(cfg, new Map(), skip ? { textRefusals: "skip" } : {})[0];
 const hex = (t: { bytes: Buffer }) => t.bytes.toString("hex");
 const refused = (what: RegExp) => expect.objectContaining({ code: "PARAM_HIDDEN_UNSUPPORTED", message: expect.stringMatching(what) });
@@ -128,7 +129,55 @@ test("the rule: the combinations an ETS download shows, and a refusal for every 
   expect(modRows.map((r) => [...r.slice(0, 7), modRule(...(r.slice(0, 7) as [never, never, never, never, never, never, never]))])).toEqual(modRows.map((r) => [...r.slice(0, 7), r[7]]));
 });
 
+test('System B "Background": the template in the full form, as far as ETS full downloads show it, refused beyond and in every other form', () => {
+  type Hidden = "rejected" | "skipped" | "unplaced";
+  const rule = (minEts: string | undefined, hidden: Hidden, accessNone: boolean, over: { fullForm?: boolean; patchAlways?: boolean; preferPartial?: boolean; mask?: "MV-0705"; option?: string } = {}) => {
+    const cfg = app({ mask: over.mask ?? "MV-07B0", option: over.option ?? "Background", minEts, preferPartial: over.preferPartial });
+    const r = hiddenParameterRule(cfg, { rejected: hidden === "rejected", untaken: hidden !== "unplaced", patchAlways: over.patchAlways ?? false, accessNone, fullForm: over.fullForm ?? true });
+    return typeof r === "string" ? r : "refuse";
+  };
+  const versions = [undefined, "2.0", "3.0d", "3.0f", "4.0", "5.0", "5.7.2", "6.0", "0.0"];
+  const table = (hidden: Hidden, accessNone: boolean) => versions.filter((v) => rule(v, hidden, accessNone) === "template");
+  expect(table("rejected", false)).toEqual([undefined, "3.0d", "3.0f", "4.0", "5.0", "5.7.2"]);
+  expect(table("rejected", true)).toEqual(["3.0d", "3.0f", "4.0", "5.0", "5.7.2"]);
+  expect(table("skipped", false)).toEqual(["4.0", "5.0", "5.7.2"]);
+  expect(table("skipped", true)).toEqual(["5.0", "5.7.2"]);
+  expect(table("unplaced", false)).toEqual(["5.0", "5.7.2"]);
+  expect(table("unplaced", true)).toEqual(["5.0", "5.7.2"]);
+  // Every other version refuses; none is ever written at the default.
+  for (const hidden of ["rejected", "skipped", "unplaced"] as const) for (const none of [false, true]) for (const v of versions) expect(rule(v, hidden, none)).not.toBe("default");
+  for (const v of versions) for (const hidden of ["rejected", "skipped", "unplaced"] as const) {
+    expect(rule(v, hidden, false, { fullForm: false })).toBe("refuse");
+    expect(rule(v, hidden, false, { preferPartial: true })).toBe("refuse");
+    expect(rule(v, hidden, false, { option: "All" })).toBe("refuse");
+  }
+  // LegacyPatchAlways keeps its own rule.
+  expect(rule("5.0", "unplaced", false, { patchAlways: true })).toBe("default");
+  expect(rule("5.0", "rejected", false, { patchAlways: true })).toBe("refuse");
+});
+
 describe("System B: the relative segment", () => {
+  test('"Background": the full form keeps a hidden parameter at the template, not owned; the other forms refuse and say why', () => {
+    // A template unlike both the default and the fill, so that leaving the byte is not mistaken for writing 00.
+    const cfg = app({ mask: "MV-07B0", minEts: "5.0", option: "Background", dataB64: "AFVVAA==" });
+    const t = fullForm(cfg);
+    expect(hex(t)).toBe("01555504");
+    expect(t.owned).toEqual([0xff, 0, 0, 0xff]);
+    // A value the project stores for the hidden parameter: refused where it is neither the default nor the template's.
+    const storing = (c: AppConfig, v: string) => buildRelativeSegmentTarget(c, new Map([[R(2), v]]), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
+    expect(() => storing(cfg, "77")).toThrow(refused(new RegExp(`${R(2)} at offset 1 .*the project stores another value`)));
+    for (const v of ["9", "85"]) expect(hex(storing(cfg, v))).toBe("01555504");
+    // Where the default is the template's byte, the stored value decides nothing, as under every other option.
+    expect(hex(storing(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", hidden: 0 }), "77"))).toBe("01000004");
+    expect(() => relative(cfg)).toThrow(refused(/writes the template over what the unit holds.*a full download is not refused for this; refusing to leave the device otherwise than ETS does$/));
+    expect(() => fullForm(app({ mask: "MV-07B0", minEts: "5.0", option: "Background", preferPartial: true }))).toThrow(refused(/PreferPartialDownloadIfApplicationLoaded.*factory image/));
+    // MinEtsVersion 4 shows the parameter in a branch not taken (P-3), not the one in no block (P-2).
+    expect(hex(fullForm(app({ mask: "MV-07B0", minEts: "4.0", option: "Background", hidden: 0 })))).toBe("01000004");
+    expect(() => fullForm(app({ mask: "MV-07B0", minEts: "4.0", option: "Background" }))).toThrow(refused(new RegExp(`${R(2)} at offset 1 .*"Background"`)));
+    // A read-back takes neither for shown.
+    expect(relative(cfg, true).hiddenRefused).toEqual(new Set([R(2), R(3)]));
+  });
+
   test("no option, MinEtsVersion 5: every hidden parameter at its default, owned", () => {
     const t = relative(app({ mask: "MV-07B0", minEts: "5.0" }));
     expect(hex(t)).toBe("01090304");
@@ -482,7 +531,7 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
   });
 
   test("idle user-facing DefaultUnionParameter respects DownloadInvisibleParameters=\"None\" (rejected) and refuses unproven combinations", () => {
-    const mk = (opts: { option?: string; minEts?: string; rejected?: boolean; secondUnrejectedRef?: boolean; patchAlways?: boolean; val?: number; bits?: 4 | 8; raw?: boolean; dataless?: boolean }) => {
+    const mk = (opts: { option?: string; minEts?: string; rejected?: boolean; secondUnrejectedRef?: boolean; patchAlways?: boolean; val?: number; bits?: 4 | 8; raw?: boolean; dataless?: boolean; accessNone?: boolean; sibling?: number }) => {
       const bits = opts.bits ?? 8;
       const typeRef = opts.raw ? `${A}_PT-RAW` : `${A}_PT-${bits}`;
       const val = opts.raw ? (opts.val === 0 ? "" : "AQID") : String(opts.val ?? (bits === 4 ? 10 : 9));
@@ -501,11 +550,13 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
   <Parameter Id="${P(1)}" Name="p1" ParameterType="${A}_PT-8" Text="p1" Value="1"><Memory CodeSegment="${A}_RS-04-00000" Offset="0" BitOffset="0"/></Parameter>
   <Union SizeInBit="${opts.raw ? 64 : 8}"><Memory CodeSegment="${A}_RS-04-00000" Offset="1" BitOffset="0"/>
     <Parameter Id="${P(2)}" Name="u1" ParameterType="${typeRef}"${opts.patchAlways ? ' LegacyPatchAlways="true"' : ""} Text="u1" Value="${val}" Offset="0" BitOffset="0" DefaultUnionParameter="true"/>
+    ${opts.sibling !== undefined ? `<Parameter Id="${P(3)}" Name="u2" ParameterType="${typeRef}" Text="u2" Value="${opts.sibling}" Offset="0" BitOffset="0"/>` : ""}
   </Union>
 </Parameters>
 <ParameterRefs>
+  ${opts.sibling !== undefined ? `<ParameterRef Id="${R(3)}" RefId="${P(3)}"/>` : ""}
   <ParameterRef Id="${R(1)}" RefId="${P(1)}"/>
-  <ParameterRef Id="${R(2)}" RefId="${P(2)}"/>
+  <ParameterRef Id="${R(2)}" RefId="${P(2)}"${opts.accessNone ? ' Access="None"' : ""}/>
   ${opts.secondUnrejectedRef ? `<ParameterRef Id="${R(2)}2" RefId="${P(2)}"/>` : ""}
 </ParameterRefs>
 ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
@@ -526,6 +577,24 @@ ${opts.option ? `<Options DownloadInvisibleParameters="${opts.option}"/>` : ""}
     expect(() => relative(mk({ option: "None", minEts: "5.0", rejected: true, secondUnrejectedRef: true }))).toThrow(refused(new RegExp(`${R(2)} .*"None"`)));
     // Unproven: System B "Background", MinEtsVersion 4.0 / 3.0f / unset, or LegacyPatchAlways refuse where default != template.
     expect(() => relative(mk({ option: "Background", minEts: "5.0", rejected: true }))).toThrow(refused(/"Background"/));
+    // "Background" in the full form: the template for a user-facing default in a rejected branch, nothing else.
+    const background = fullForm(mk({ option: "Background", minEts: "5.0", rejected: true }));
+    expect([hex(background), background.owned]).toEqual(["0100", [0xff, 0]]);
+    expect(() => buildRelativeSegmentTarget(mk({ option: "Background", minEts: "5.0", rejected: true }), new Map([[R(2), "7"]]), 4, { ownIdleUnionDefaults: true, fullForm: true }))
+      .toThrow(refused(/the project stores another value/));
+    // A value stored on another member of the idle union lies on the same bits (default 0, the template's, or not).
+    for (const sibling of [0, 3]) {
+      const union = mk({ option: "Background", minEts: "5.0", rejected: true, sibling });
+      expect(hex(fullForm(union))).toBe("0100");
+      const storing = (v: string, cfg = union) => buildRelativeSegmentTarget(cfg, new Map([[R(3), v]]), 4, { ownIdleUnionDefaults: true, fullForm: true })!;
+      expect(() => storing("7")).toThrow(refused(new RegExp(`${R(3)} .*the project stores another value`)));
+      for (const v of ["0", String(sibling)]) expect(hex(storing(v))).toBe("0100");
+      expect(hex(storing("7", mk({ option: "None", minEts: "5.0", rejected: true, sibling })))).toBe("0100");
+    }
+    for (const minEts of ["3.0d", "4.0", "5.0"]) expect(() => fullForm(mk({ option: "Background", minEts, rejected: true, accessNone: true }))).toThrow(refused(/hidden Access="None" union default/));
+    expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: false }))).toThrow(refused(/hidden union default.*"Background"/));
+    expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: true, secondUnrejectedRef: true }))).toThrow(refused(/hidden union default.*"Background"/));
+    expect(() => fullForm(mk({ option: "Background", minEts: "5.0", rejected: true, patchAlways: true }))).toThrow(refused(/LegacyPatchAlways union default/));
     expect(() => relative(mk({ minEts: "4.0", rejected: true }))).toThrow(refused(/hidden union default.*MinEtsVersion "4\.0"/));
     expect(() => relative(mk({ minEts: "3.0f", rejected: true }))).toThrow(refused(/MinEtsVersion "3\.0f"/));
     expect(() => relative(mk({ rejected: true }))).toThrow(refused(/MinEtsVersion not declared/));

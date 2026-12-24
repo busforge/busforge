@@ -1420,7 +1420,7 @@ export class SystemBProfile extends DeviceProfile {
     // first, refuses every other mode and the unfilled allocation of a segment no capture shows it with.
     const filled = relParamFullMode(proc) !== "0";
     const fillByte = relParamFillByte(proc);
-    const { target, comObj, addr, assoc, security } = images ? images() : this.systemBImages(cfg, ctx, filled ? fillByte : undefined);
+    const { target, comObj, addr, assoc, security } = images ? images() : this.systemBImages(cfg, ctx, { fullFill: filled ? fillByte : undefined });
 
     // Whether the closing A_Restart must prove a reboot. thelsing/knx persists ON the restart, so a
     // device that does not reboot lost the download; other firmware persists at LoadCompleted and
@@ -1490,9 +1490,9 @@ export class SystemBProfile extends DeviceProfile {
 
   // The images a full download writes, in either form: the parameter target, the com-object table
   // authored for this configuration and its links, both group tables and, on a Data Secure device, the
-  // security object. `fullFill` is the filled allocation's fill byte (full form only; partial form
+  // security object. `full` for the full form, with the filled allocation's fill byte (the partial form
   // keeps the unit's unowned bytes).
-  private systemBImages(cfg: AppConfig, ctx: FullDownloadInputs, fullFill?: number): SystemBImages {
+  private systemBImages(cfg: AppConfig, ctx: FullDownloadInputs, full?: { fullFill: number | undefined }): SystemBImages {
     const { model, instances } = moduleAwareModel(cfg, ctx.params, ctx.moduleInstances ?? []);
     const unmapped = unmappedParamRefs(model, ctx.params);
     if (unmapped.length) {
@@ -1506,7 +1506,7 @@ export class SystemBProfile extends DeviceProfile {
     // In the full form the download owns the whole segment: every byte we do not derive is the
     // allocation's fill (filled allocation) or the segment's <Data> it writes (unfilled). The partial form
     // merges the owned bytes into the unit's segment.
-    const target = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true, ...(fullFill !== undefined ? { fullFill } : {}) });
+    const target = buildRelativeSegmentTarget(cfg, ctx.params, LSM, { moduleInstances: instances, ownIdleUnionDefaults: true, ...(full ? { ...full, fullForm: true } : {}) });
     if (!target || target.size === 0) throw new ProductError("EMPTY_IMAGE", "built an empty parameter image; refusing to download");
 
     const view = buildDeviceConfig(cfg, ctx.params, undefined, instances);
@@ -1552,13 +1552,14 @@ export class SystemBProfile extends DeviceProfile {
     refuseKnxIpSettings(cfg, ctx.knxIp);
     // For either form, with the association table in its long form; the unit's form is asked below.
     // On a dataless segment with a non-zero filled allocation, the full form checks hidden parameters
-    // against the fill byte while the partial form keeps the unit's unowned bytes.
+    // against the fill byte while the partial form keeps the unit's unowned bytes. Under "Background"
+    // hiddenParameterRule takes the full form only.
     const filled = relParamFullMode(proc) !== "0";
     const fillByte = relParamFillByte(proc);
     const fullFill = filled && fillByte !== 0 && cfg.segments.find((s) => s.lsm === LSM)?.data.length === 0 ? fillByte : undefined;
     const canPartial = proc.preferPartialIfLoaded && closesAtOnce(cfg) && !persistsOnLoadCompleted(cfg);
-    const fullImages = builtBefore(() => this.systemBImages(cfg, { ...ctx, proc }, fullFill));
-    const partialImages = canPartial && fullFill !== undefined ? builtBefore(() => this.systemBImages(cfg, { ...ctx, proc })) : fullImages;
+    const fullImages = builtBefore(() => this.systemBImages(cfg, { ...ctx, proc }, { fullFill }));
+    const partialImages = canPartial && (fullFill !== undefined || cfg.downloadInvisibleParameters === "Background") ? builtBefore(() => this.systemBImages(cfg, { ...ctx, proc })) : fullImages;
     await runDeclaredChecks(dev, coverage);
     // ETS reads the association table's description first and writes entries of the width it gives: the short
     // form on the MDT IP Interface/Router (its full-download capture), the long one everywhere else captured.

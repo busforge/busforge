@@ -314,8 +314,11 @@ that preserves a working device and one that corrupts a channel.
   `DefaultUnionParameter` when `DownloadInvisibleParameters` is unset and `MinEtsVersion` is 5 or
   later, and keeps the `<Data>` template unowned under `DownloadInvisibleParameters="None"` when
   every `ParameterRef` of that `DefaultUnionParameter` lies in a rejected branch (for both
-  user-facing and `Access="None"` members); every other combination (unrejected under `"None"`,
-  `"Background"`, `MinEtsVersion` below 5 or unset, `LegacyPatchAlways`, or `Access="None"` /
+  user-facing and `Access="None"` members). Under `"Background"` a full download keeps the template
+  for a user-facing member in a rejected branch within the bounds of
+  [R14](load-procedures.md#the-rules-by-level). Every
+  other combination (unrejected under `"None"` or `"Background"`, the remaining `"Background"` cases,
+  `MinEtsVersion` below 5 or unset without the option, `LegacyPatchAlways`, or `Access="None"` /
   `TypeRawData` outside rejected `"None"`) refuses (`PARAM_HIDDEN_UNSUPPORTED`) where default and
   template differ. Idle unions inside module instances stay unowned (see [roadmap.md](roadmap.md)).
 - **A non-union module-instance (`…_MI-…`) parameter is owned at its effective value when ACTIVE,
@@ -344,7 +347,7 @@ that preserves a working device and one that corrupts a channel.
   `verify` (device-internal; a `ParameterRef/@Access="None"` on a user-facing `<Parameter>` stays
   verified). Under System B `DownloadInvisibleParameters="None"` (rejected branches) and System 7
   `DownloadInvisibleParameters="Background"`, ETS keeps the segment template and Busforge leaves
-  them unowned. Unproven `Access="None"` combinations (such as System 7 without
+  them unowned; a full download on System B under `"Background"` does so within the bounds of R14. Unproven `Access="None"` combinations (such as System 7 without
   `DownloadInvisibleParameters`, System B `MinEtsVersion` 4, hidden `Access="None"`
   `LegacyPatchAlways` parameters, or idle `Access="None"` `DefaultUnionParameter` members outside
   rejected branches under System B `"None"`) are refused where default and template differ.
@@ -366,7 +369,11 @@ that preserves a working device and one that corrupts a channel.
   it too). A `choose` on a Merker no active branch places rejects nothing; the `LegacyPatchAlways`
   parameter it gates on the MIX 2 is written at its default. An application without the option and
   with `MinEtsVersion` 5 or later gets every such parameter written at its default, as the GVS AMMA's
-  ETS downloads show. A combination no ETS download shows is refused (`PARAM_HIDDEN_UNSUPPORTED`) where
+  ETS downloads show. Under `"Background"` ETS puts such a parameter's bytes at the template and writes
+  them with its image. Its full download, which writes the whole segment, leaves the unit as one that
+  does not own them, so Busforge follows it there (R14 names the bounds); a parameter or structural
+  flash, and the partial form of a full download, are refused, because ETS writes the template there
+  over what the unit holds. A combination no ETS download shows is refused (`PARAM_HIDDEN_UNSUPPORTED`) where
   the default and the template differ.
 - **A displaced channel variant is not owned.** A channel configured as a module occupies the
   memory of the simple-channel variant. The top-level variant's parameters still parse and
@@ -734,7 +741,9 @@ This holds for what the captures show: applications that name **no ETS download 
 on products whose catalogue entry carries **no factory image** (`Hardware2Program/@LoadedImage`).
 Every application in the test corpus whose full download is compared is such an application (no
 recorded application names a download plugin, and the catalogue-sweep products that carry a factory
-image are currently refused or incomplete). ETS downloads an application that
+image are refused or incomplete). On a product with a factory image ETS leaves the communication flag
+of unlinked objects set (`M-0022_A-2101-10-E951-O00A7`, `M-00A7_A-2103-10-DB2A`,
+`M-00A7_A-2151-10-1954`). ETS downloads an application that
 names a plugin (`<Static><Extension EtsDownloadPlugin="{GUID}">`, a non-empty value) through
 that plugin, and no capture shows what it writes into the com-object table. For such an
 application Busforge refuses the full download and every group-address flash that writes the
@@ -743,8 +752,10 @@ table, and with them the structural flash, before anything is sent
 holds it, stays offered on a device the project has programmed, and a device it never programmed
 is pointed at ETS (`NEVER_PROGRAMMED_USE_ETS`). A factory image that holds
 the com-object table is not yet detected: the catalogue attribute does not reach the write
-path, so such a product is written by the rule above ([roadmap.md](roadmap.md)). None of the
-factory-image products in the test corpus is currently compared against Busforge.
+path, so such a product is written by the rule above ([roadmap.md](roadmap.md)). Every factory-image
+product in the test corpus declares `PreferPartialDownloadIfApplicationLoaded`, and a hidden parameter
+of a System B `"Background"` application that declares it stays refused for that reason
+(`PARAM_HIDDEN_UNSUPPORTED`).
 
 ### MV-0705 layout: manufacturer template plus overlay
 

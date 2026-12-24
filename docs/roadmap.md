@@ -114,15 +114,32 @@ depends on is hardware-proven.
 - **Idle unions in module instances and unproven option combinations.** The full download and the
   System B parameter flash handle top-level idle unions' `DefaultUnionParameter` as ETS does where
   captures prove it (written at default without `DownloadInvisibleParameters` from `MinEtsVersion` 5,
-  kept at template for rejected branches under `DownloadInvisibleParameters="None"`, refused for
-  unproven combinations such as unrejected `"None"`, `"Background"`, `MinEtsVersion` below 5,
-  `LegacyPatchAlways`, or `Access="None"` outside rejected `"None"`). Inactive non-union
+  kept at template for rejected branches under `DownloadInvisibleParameters="None"` and, in a full
+  download, under `"Background"`, refused for unproven combinations such as unrejected ones,
+  `MinEtsVersion` below 5 without the option, `LegacyPatchAlways`, or `Access="None"` outside rejected `"None"`
+  branches). Inactive non-union
   module-instance parameters similarly follow their ETS-proven rules (written at default on System B
   without `DownloadInvisibleParameters` from `MinEtsVersion` 5 for user-facing parameters, kept at
   template under System B `"None"` untaken choose branches and `"Background"` rejected branches and
   System 7 `"Background"`, refused for unproven combinations such as `Access="None"` without the
   option, `LegacyPatchAlways`, `TypeColor`, `TypeRawData`, or `MinEtsVersion` below 5). Idle unions
   in module instances remain unowned because no capture covers them yet.
+- **Hidden parameters under System B `"Background"` outside the full form.** ETS's download into the
+  loaded application writes the hidden parameters' template bytes over what the unit holds
+  (`M-0004_A-1111-12-8CCD-O000A`, `M-0022_A-20D3-11-4134-O000A`, `M-0216_A-0001-01-9381`, and
+  `M-00A7_A-2101-10-A85C`, whose stamps did not match ETS's record). Busforge refuses its
+  parameter flash, structural flash and partial form where a plain hidden default differs from the
+  template. Lifting that takes writing those template bytes, and an ETS capture of a parameter change on
+  such an application with matching stamps. Module-instance parameters in a rejected branch and hidden
+  parameters whose default equals the template are not refused there, so a value a former configuration
+  left in their bytes stays on the unit where ETS resets it.
+- **A stored value of a hidden parameter under System B `"Background"`.** No capture is of a
+  project that stores another value than the default for a hidden plain parameter or a member of an idle union.
+  Where the default differs from the template, the full download of such a project is refused; one ETS full
+  download with such a value settles it. Module-instance parameters are not checked for it.
+- **Hidden `LegacyPatchAlways` parameters in a rejected branch under System B `"Background"`.** Two
+  captured full downloads write them at their default (`M-006B_A-106C-30-08E8-O00C9`,
+  `M-0088_A-1087-10-2458-O00C9`, `MinEtsVersion` 5.0); Busforge refuses them.
 - **Dataless System B background coverage edge cases.** On a dataless `RelativeSegment` under
   `DownloadInvisibleParameters="Background"` (or unset with `MinEtsVersion` below 5), Busforge covers
   every byte of every declared `<Parameter>` (union members included) when `Fill="0"` and refuses
@@ -221,9 +238,9 @@ depends on is hardware-proven.
   property writes inside the load, `DeclarePropDesc`, `CompareRelMem`, `<choose>` in a procedure: what is
   shown of each and what settles it is in [load-procedures.md](load-procedures.md#steps-refused-until-a-capture-shows-them).
 - **Coded refusals backed by ETS 6.4.1 simulator wire captures.** The catalogue reference sweep
-  ([status.md](status.md#catalogue-reference-into-a-simulator)) records **124** rows where ETS 6.4.1
+  ([status.md](status.md#catalogue-reference-into-a-simulator)) records **104** rows where ETS 6.4.1
   completed an application download into the simulator and Busforge returned a coded refusal, across eight
-  classes: `PARAM_HIDDEN_UNSUPPORTED` (63), `FULL_DOWNLOAD_SEGMENT_UNKNOWN` (28),
+  classes: `PARAM_HIDDEN_UNSUPPORTED` (43), `FULL_DOWNLOAD_SEGMENT_UNKNOWN` (28),
   `FULL_DOWNLOAD_STEP_UNSUPPORTED` (10), `LOAD_PROCEDURE_SIZE_MISMATCH` (6),
   `COM_OBJECT_TABLE_EMPTY` (6), `LOAD_STEP_UNSUPPORTED` (5),
   `TASK_SEGMENT_MANUFACTURER_UNSUPPORTED` (3), and `PARAM_BYTE_ORDER_UNSUPPORTED` (3). Their stored
@@ -238,8 +255,11 @@ depends on is hardware-proven.
   A factory image is not yet detected: `Hardware2Program/@LoadedImage` has to be taken from the catalogue
   at import and reach the write path, as the PEI program does, so that a product whose factory image
   holds the com-object table is refused the same writes. An ETS capture of a download of either kind
-  settles what the table holds; no recorded application in the test corpus names a download plugin, and
-  the factory-image products present in the catalogue sweep are currently refused or incomplete.
+  settles what the table holds; no recorded application in the test corpus names a download plugin. Three
+  captured factory-image products show the flag left set (`M-0022_A-2101-10-E951-O00A7`,
+  `M-00A7_A-2103-10-DB2A`, `M-00A7_A-2151-10-1954`). Detecting the image also lifts the refusal of hidden
+  parameters under System B `"Background"` for the applications that declare
+  `PreferPartialDownloadIfApplicationLoaded` and ship without one.
 - **The default branch of a `<choose>` no ETS download decides.** ETS takes no default branch of a choose
   on a ParameterRef nothing places, as its downloads of shown parameters' refs show, and takes it on a
   memoryless page parameter heading a reached block, numeric ones included

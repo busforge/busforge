@@ -218,9 +218,10 @@ export interface RunState {
   // Requests the unit did not take: negatively confirmed on the line, or numbered outside a connection
   // (the unit drops them or answers T_Disconnect). Recorded, not compared.
   notTaken: string[];
-  // Allocations with fill the run shows no table reference for: their segment's octets are not known, so
-  // the run's final state cannot be compared (compareRuns refuses it). A run the simulator refused may hold one.
-  unplaced: string[];
+  // Allocations with fill the run shows no table reference for: their segment's octets are not known. ETS asks for
+  // no reference where its image is the fill throughout (M-01F9_A-0001-01-E827); a run the simulator refused may
+  // hold one too. compareRuns places them by the other run or refuses the comparison.
+  unplaced: { lsm: number; size: number; fill: number }[];
   // The requests that change the unit: every one but the reads.
   writes: number;
   // How many of them the unit took after its last restart (the restart not counted); null without a restart.
@@ -297,7 +298,7 @@ export function runState(text: string, tool: string, device: number, mask: strin
   // An allocation with fill sets its whole segment, where the unit reported it, over every earlier write.
   for (const f of r.fills) {
     const ref = s.tableReferences.get(f.lsm);
-    if (ref === undefined) { s.unplaced.push(`object ${f.lsm} allocated with fill ${f.fill.toString(16).padStart(2, "0")}, at no table reference the run shows`); continue; }
+    if (ref === undefined) { s.unplaced.push({ lsm: f.lsm, size: f.size, fill: f.fill }); continue; }
     const at = parseInt(ref, 16);
     for (let a = at; a < at + f.size; a++) if ((r.order.get(a) ?? -1) < f.n) { s.memory.set(a, f.fill); s.memoryService.set(a, "allocation fill"); r.order.set(a, f.n); }
   }
@@ -372,12 +373,30 @@ function octets(hex: string): string {
 }
 const list = (xs: string[] | undefined) => xs === undefined || xs.length === 0 ? "none" : xs.map(octets).join(", ");
 
+// The run with its unplaced allocations at the reference the unit gave the other run, which sent that object the same
+// load controls: a run that never asked for the reference wrote nothing into the segment, which holds the fill.
+function placedByOther(who: string, run: RunState, other: RunState): RunState {
+  if (!run.unplaced.length) return run;
+  const memory = new Map(run.memory), memoryService = new Map(run.memoryService);
+  const left = run.unplaced.filter(({ lsm, size, fill }) => {
+    const ref = other.tableReferences.get(lsm);
+    if (ref === undefined || JSON.stringify(run.loadControls.get(lsm)) !== JSON.stringify(other.loadControls.get(lsm))) return true;
+    const at = parseInt(ref, 16);
+    for (let a = at; a < at + size; a++) {
+      if (memory.has(a)) return true;
+      memory.set(a, fill);
+      memoryService.set(a, "allocation fill");
+    }
+    return false;
+  });
+  if (left.length) throw new Error(`${who}'s run cannot be compared: ${left.map((u) => `object ${u.lsm} allocated with fill ${u.fill.toString(16).padStart(2, "0")}, at no table reference the run shows`).join("; ")}`);
+  return { ...run, memory, memoryService };
+}
+
 // Every difference of Busforge's run from ETS's, the first first: memory, property writes, load controls,
 // function-property commands, load states and table references at the end, the restart, other services.
-export function compareRuns(ets: RunState, busforge: RunState): string[] {
-  for (const [who, st] of [["ETS", ets], ["Busforge", busforge]] as const) {
-    if (st.unplaced.length) throw new Error(`${who}'s run cannot be compared: ${st.unplaced.join("; ")}`);
-  }
+export function compareRuns(etsRun: RunState, busforgeRun: RunState): string[] {
+  const ets = placedByOther("ETS", etsRun, busforgeRun), busforge = placedByOther("Busforge", busforgeRun, etsRun);
   const out: string[] = [];
   const at = (n: number) => `0x${n.toString(16).padStart(4, "0")}`;
   const addrs = [...new Set([...ets.memory.keys(), ...busforge.memory.keys()])].sort((a, b) => a - b);

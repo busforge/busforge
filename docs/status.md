@@ -187,6 +187,10 @@ What each row does not show:
   ([load-procedures.md](load-procedures.md#the-rules-by-level), R14), for the combinations an ETS
   download shows: every corpus application is one of them (capture comparison and ETS's download
   records), and bussard's synthetic products show MinEtsVersion 4 against 6 on System B and System 7.
+  On System B under `"Background"` that holds for the full download of an application without
+  `PreferPartialDownloadIfApplicationLoaded` only, shown into a simulator (20 applications whose hidden
+  defaults differ from the template, the Merten MEG6185 among them) and on no unit; writing only changes stays
+  refused, and so does such a parameter the project stores another value than its default for.
   Any other combination, System 1 included, is refused where the default and the template differ
   (`PARAM_HIDDEN_UNSUPPORTED`); a read-back leaves such a parameter out.
 - **Jung 400021SE** runs in Data Secure mode, secure-commissioned by ETS. Its plain claims were shown
@@ -568,15 +572,15 @@ Beside the real-hardware runs above, the private test corpus holds a reference s
 into a simulated device (`tools/ets-sweep.ts`, [testing.md](testing.md#a-sweep-row-ets-and-busforge-into-the-same-simulated-unit))
 covering default-parameter application downloads (full or partial form as ETS chooses, alongside
 own-unit calibration rows) across masks `MV-07B0`, `MV-0705`, and `MV-0701`: **540** stored rows
-across **528** applications from **138** manufacturers, with **200 of 200** compared ETS `LoadedImage`
-records byte-identical over **594,384** bytes.
+across **528** applications from **138** manufacturers, with **218 of 218** compared ETS `LoadedImage`
+records byte-identical over **643,894** bytes.
 
-- **237 `identical`** (203 `MV-07B0`, 30 `MV-0705`, 4 `MV-0701`): every compared load control, property
+- **257 `identical`** (223 `MV-07B0`, 30 `MV-0705`, 4 `MV-0701`): every compared load control, property
   write, restart, non-read service, and written byte (with its memory service) matches ETS 6.4.1 on the
   simulated unit.
 - **2** deliberate own-unit differential/full-image differences with identical final memory,
   **0 `busforge-only`**, and **0** unexplained differences.
-- **124** coded Busforge refusals with ETS 6.4.1 wire captures kept for offline follow-up
+- **104** coded Busforge refusals with ETS 6.4.1 wire captures kept for offline follow-up
   ([roadmap.md](roadmap.md#device-coverage)).
 - **177** donor/simulator refusals where the simulated unit cannot answer a request honestly without
   inventing bytes.

@@ -526,7 +526,7 @@ describe("System B full download on a dataless RelativeSegment with Fill=255", (
   //   - offsets 0..3, 5..7, 10..59, 61..127: unowned -> stay at allocation fill 0xFF and are never written
   // Notice offset 4 and offset 8 are only 3 bytes apart (< FILL_RUN_SKIPPED = 31): unowned offsets 5..7
   // MUST NOT be bridged or written over the bus.
-  const synthXml = (opts: { data?: string; mask?: string; mode?: string; fill?: string; preferPartial?: boolean; hiddenVal?: number } = {}) => `<?xml version="1.0" encoding="utf-8"?>
+  const synthXml = (opts: { data?: string; mask?: string; mode?: string; fill?: string; preferPartial?: boolean; hiddenVal?: number; option?: string } = {}) => `<?xml version="1.0" encoding="utf-8"?>
 <KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00A6"><ApplicationPrograms>
 <ApplicationProgram Id="${APP_ID}" ApplicationNumber="37" ApplicationVersion="48" MaskVersion="MV-07B0" MinEtsVersion="5.0" DefaultLanguage="en-US" LoadProcedureStyle="MergedProcedure" Name="DatalessFill">
 <Static>
@@ -560,7 +560,7 @@ describe("System B full download on a dataless RelativeSegment with Fill=255", (
   </LoadProcedure>
   <LoadProcedure MergeId="4"><LdCtrlWriteRelMem AppliesTo="full,par" ObjIdx="4" Offset="0" Size="${SIZE}" Verify="true"/></LoadProcedure>
 </LoadProcedures>
-<Options DownloadInvisibleParameters="None" SupportsExtendedMemoryServices="true"${opts.preferPartial ? ' PreferPartialDownloadIfApplicationLoaded="true"' : ""}/>
+<Options DownloadInvisibleParameters="${opts.option ?? "None"}" SupportsExtendedMemoryServices="true"${opts.preferPartial ? ' PreferPartialDownloadIfApplicationLoaded="true"' : ""}/>
 </Static>
 <Dynamic><ChannelIndependentBlock><ParameterBlock Id="${APP_ID}_PB-1" Name="main" Text="Main">
   <ParameterRefRef RefId="${APP_ID}_P-1_R-1"/>
@@ -608,6 +608,22 @@ describe("System B full download on a dataless RelativeSegment with Fill=255", (
       const want = i === 4 ? 0x80 : i === 8 ? 0x00 : i === 60 ? 0x12 : 0xff;
       expect(l4Seg.image[i]).toBe(want);
     }
+  });
+
+  test('"Background": the full download leaves a hidden parameter at the template, the writes of changes refuse before the first request', async () => {
+    const data = Buffer.alloc(SIZE, 0x55).toString("base64");
+    const xml = synthXml({ option: "Background", data, hiddenVal: 9, fill: "0" });
+    const cfg = parseAppConfig(xml);
+    const plan = classify(cfg).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(xml) });
+    expect(plan.segments.find((s) => s.lsm === 4)!.image[20]).toBe(0x55);
+    const untouched = new Proxy({}, { get: (_, k) => { throw new Error(`the device was asked (${String(k)})`); } }) as KnxDevice;
+    const ctx = { ia: "1.1.1", deviceId: "d", dataDir: "/nonexistent", dryRun: false, params: new Map([[`${APP_ID}_P-4_R-4`, "19"]]), baseParams: new Map(), links: [], baseLinks: [] };
+    const hidden = expect.objectContaining({ code: "PARAM_HIDDEN_UNSUPPORTED" });
+    expect(await classify(cfg).flashParameters(untouched, "MV-07B0", ctx as never).catch((e: unknown) => e)).toEqual(hidden);
+    expect(await classify(cfg).flashStructure(untouched, "MV-07B0", ctx as never).catch((e: unknown) => e)).toEqual(hidden);
+    // Both forms of the full download refuse an application that prefers the partial one.
+    const prefer = synthXml({ option: "Background", data, hiddenVal: 9, fill: "0", preferPartial: true });
+    expect(() => classify(parseAppConfig(prefer)).planFullDownload("MV-07B0", { ia: "1.1.1", params: new Map(), links: [], proc: parseLoadProcedures(prefer) })).toThrow(hidden);
   });
 
   test("partial download form does not apply the full-download fill to hidden-parameter checks", () => {
